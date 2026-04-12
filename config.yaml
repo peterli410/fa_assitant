@@ -1,0 +1,38 @@
+audio_play:
+  channels: 1
+  sample_rate: 24000
+  chunk_size: 1024
+audio_record:
+  channels: 1
+  sample_rate: 16000
+  vad_mode: 3
+  chunk_duration_ms: 30
+  silence_duration_ms: 1000
+  silence_sensitive: 2
+  min_voice_duration_ms: 2000
+  no_voice_reminder_ms: 6000
+  no_voice_reminder_times: 2
+wake_up:
+  api_type: "picovioce"
+  model: "black-eye_en_linux_v3_0_0.ppn"
+  api_key: "hTTdzXQdJEv9OlAMtRjObhlGQKF8GWIdkxsX+ffdtd0KP8azg/TGjw=="
+  config_path: "Black-eye_en_linux_v3_0_0/Black-eye_en_linux_v3_0_0.ppn"
+  sensitive: 0.3
+speak_to_text:
+  model: "medium"
+text_to_speak:
+  repo_id:  "hexgrad/Kokoro-82M-v1.1-zh"
+  sample_rate: 24000
+#if use local model, enable below
+ollama:
+  model_type: "gemma3:270m"
+  model_temperature: 0.4
+azure:
+  model_type: "gpt-5"
+  api_version: "2025-03-01-preview"
+  api_key: <your key>
+  azure_deployment_name: "gpt-5.1"
+  url: <your url>
+  model_temperature: 0.4
+raw_voice:
+  file_path: "raw_audio"

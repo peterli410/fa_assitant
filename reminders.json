@@ -1,0 +1,34 @@
+{
+    "items": [
+        {
+            "reminder_type": "recurring",
+            "recurring_type": "monthly",
+            "id": "7b175521-1ea6-460e-ab99-862266539675",
+            "day_of_month": "03",
+            "time": "09:00",
+            "reminder_content": "去骑自行车"
+        },
+        {
+            "reminder_type": "one-shot",
+            "id": "0ddd18e8-10fa-461c-83e7-9f765cc8dc6d",
+            "date_time": "2026-03-24 22:00",
+            "reminder_content": "做了糖装"
+        },
+        {
+            "reminder_type": "recurring",
+            "recurring_type": "weekly",
+            "id": "c037a45b-93fe-4e8b-9039-7567d986fb29",
+            "day_of_week": "Saturday",
+            "time": "07:00",
+            "reminder_content": "去買肉"
+        },
+        {
+            "reminder_type": "recurring",
+            "recurring_type": "weekly",
+            "id": "bc33b79d-bdeb-4a72-b5c3-b1c6f3e82679",
+            "day_of_week": "Monday",
+            "time": "20:00",
+            "reminder_content": "写作业"
+        }
+    ]
+}
