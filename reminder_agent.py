@@ -758,7 +758,7 @@ class ReminderAgent(BaseProxy):
         AgentLogger.debug(f"Data received for one-shot type deciding: {data}")
         if data is not "":
             date_time_extraction_template = """
-            Now is {current_time}. This is a kind of one-shot reminder and datetime must be given explicitly and behind current time. Based on the input "{message}" and combine the context to extract the datetime and the reminder content in the format:
+            Now is {current_time}. This is a kind of one-shot reminder, and its datetime must be given explicitly and behind current time. Based on the input "{message}" and combine the context to extract the datetime and the reminder content in the format:
             ```json {{"date_time": <YYYY-MM-DD HH:MM>, "reminder_content": <reminder content>, "response_to_user": <response>}} ```. 
             If the input is unclear, ask for more information in the format
             ``` json {{"response_to_user": <your question>}} ```.
@@ -768,7 +768,7 @@ class ReminderAgent(BaseProxy):
             response = self.__chat_agent.step(date_time_extraction_template.format(current_time=utils.get_current_timestamp(), message=data))
         else:
             date_time_extraction_template = """
-            Now is {current_time}. This is a kind of one-shot reminder and datetime must be given explicitly and behind current time. Combine the context to extract the datetime and the reminder content in the format: 
+            Now is {current_time}. This is a kind of one-shot reminder, and its datetime must be given explicitly and behind current time. Combine the context to extract the datetime and the reminder content in the format: 
             ```json {{"date_time": <YYYY-MM-DD HH:MM>, "reminder_content": <reminder content>, "response_to_user": <response>}} ``` . 
             If the input is unclear, ask for more information in the format:
             ``` json {{"response_to_user": <your question>}} ```.
@@ -864,6 +864,7 @@ class ReminderAgent(BaseProxy):
         self.__json_obj['items'].append(self.__new_reminder)
         self.__save_reminder_to_file()
         self.__refine_scheduler()
+        self.__cleanup_chat_history()
         self.back_to_idle()
 
     def __handle_reminder_wait_for_user_ack(self):
@@ -884,9 +885,22 @@ class ReminderAgent(BaseProxy):
     
     def __handle_reminder_completed(self):
         AgentLogger.debug("User acknowledged the reminder successfully.")
-        '''        Remove all the reminders from active reminders.        '''
+        active_reminder_closed = """
+        Based on the active reminders "{active_reminders}", generate a summary of the completed reminders to notify the user.
+        please output in the format: ```json {{"response_to_user":<your summary>}} ```
+        """
+        response = self.__chat_agent.step(active_reminder_closed.format(active_reminders=json.dumps(self.__active_json_obj, ensure_ascii=False)))
+        json_content = utils.extract_json_from_response(response.msg.content)
+        AgentLogger.debug(f"Extracted JSON content for closed reminder messages: {json_content}")
+        try:
+            result_obj = json.loads(json_content)
+            self.send_message(result_obj["response_to_user"], True)
+        except json.JSONDecodeError as e:
+            AgentLogger.error(f"JSON decoding error: {e}")
+
         for reminder in self.__active_json_obj['items'][:]:
             self.__active_json_obj['items'].remove(reminder)
+        self.__cleanup_chat_history()
         self.back_to_idle()
 
     def __handle_reminder_timeout(self):

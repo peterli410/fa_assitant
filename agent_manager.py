@@ -21,6 +21,7 @@ from logger_output import AgentLogger
 import os
 from websockets.exceptions import ConnectionClosedError
 from control_msg_const import ControlMsgConst
+import speech_to_text_factory
 
 class AgentManager:
     SYS_DESC_TEMPLATE = """
@@ -67,7 +68,7 @@ class AgentManager:
         self.__text2speak.start()
         self.__audio_record = AudioRecord(self.__audio_record_queue, self.__pa, self.__silent_callback, self.__no_voice_detect_callback)
         self.__audio_record.start()
-        self.__speech_to_text = SpeechToText(self.__audio_record_queue, self.__speach2text_queue)
+        self.__speech_to_text = speech_to_text_factory.create_speech_to_text(self.__audio_record_queue, self.__speach2text_queue)
         self.__speech_to_text.start()
         self.__wakeup_obj = PicoWakeUp(self.__pa, self.__wakeup_check).start()
         self.__machine = Machine(model=self, states=self.__states, transitions=self.__transitions, initial='Idle')
@@ -256,8 +257,8 @@ class AgentManager:
             self.__timer = None
 
     def __silent_callback(self):
-        AgentLogger.debug("Silence detected.")
-        self.__reset_timer()
+        AgentLogger.debug("Silence detected in AgentManager.")
+        # self.__reset_timer()
 
     def __no_voice_detect_callback(self, count):
         AgentLogger.debug(f"No voice detected for {count} times.")

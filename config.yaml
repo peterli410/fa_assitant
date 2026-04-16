@@ -19,11 +19,14 @@ wake_up:
   config_path: "Black-eye_en_linux_v3_0_0/Black-eye_en_linux_v3_0_0.ppn"
   sensitive: 0.3
 speak_to_text:
-  model: "medium"
+  type: "funASR"
+  whisper:
+    model: "medium"
+  funASR:
+    model: "paraformer-zh"
 text_to_speak:
   repo_id:  "hexgrad/Kokoro-82M-v1.1-zh"
   sample_rate: 24000
-#if use local model, enable below
 ollama:
   model_type: "gemma3:270m"
   model_temperature: 0.4
@@ -33,6 +36,10 @@ azure:
   api_key: <your key>
   azure_deployment_name: "gpt-5.1"
   url: <your url>
+  model_temperature: 0.4
+zhipu:
+  model_type: "GLM-4-Flash"
+  api_key: "<your key>"
   model_temperature: 0.4
 raw_voice:
   file_path: "raw_audio"
