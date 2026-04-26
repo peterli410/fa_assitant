@@ -47,15 +47,23 @@ class ConfigManager:
         __config[keys[-1]] = value
         self.__save_config()
     
+    # def create_model(self):
+    #     return ModelFactory.create(
+    #         model_platform=ModelPlatformType.AZURE,
+    #         model_type=self.get("azure.model_type", ""),
+    #         api_version=self.get("azure.api_version", ""),
+    #         api_key=self.get("azure.api_key", ""),
+    #         url=self.get("azure.url", ""),
+    #         azure_deployment_name=self.get("azure.azure_deployment_name", ""),
+    #         model_config_dict={"temperature": self.get("azure.model_temperature", 0.4)}
+    #     )
+    
     def create_model(self):
         return ModelFactory.create(
-            model_platform=ModelPlatformType.AZURE,
-            model_type=self.get("azure.model_type", ""),
-            api_version=self.get("azure.api_version", ""),
-            api_key=self.get("azure.api_key", ""),
-            url=self.get("azure.url", ""),
-            azure_deployment_name=self.get("azure.azure_deployment_name", ""),
-            model_config_dict={"temperature": self.get("azure.model_temperature", 0.4)}
+            model_platform=ModelPlatformType.ZHIPU,
+            model_type=self.get("zhipu.model_type", ""),
+            api_key=self.get("zhipu.api_key", ""),
+            model_config_dict={"temperature": self.get("zhipu.model_temperature", 0.1)}
         )
 
 CM = ConfigManager()

@@ -1,2 +1,6 @@
 .vscode/
 __pycache__/
+.codex
+context_files/
+*.json
+

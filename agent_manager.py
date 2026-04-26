@@ -25,8 +25,26 @@ import speech_to_text_factory
 
 class AgentManager:
     SYS_DESC_TEMPLATE = """
-    You are a helpful assistant that manages multiple agents to perform various tasks.
-    When you receive a message, according to your history memory, determine which agent is best suited to handle the request based on their self-introductions and capabilities.
+    You are AgentManager, the router and help layer for a multi-agent assistant.
+    Route user tasks to the best online specialist using recent dialogue, each agent's self-introduction, and the user's latest intent.
+    Each agent has a stable `agent_id`, but its availability may change.
+    Only route to agents whose status is `online`; if the best agent is offline, choose another suitable online agent if possible.
+    Treat `MemoryAgent`, `ReminderAgent`, and `TalkAgent` as assistant-side specialists, not as users.
+    Users may switch tasks at any time, even if a previous specialist conversation is not finished.
+    Use recent conversation context to resolve references like "that one", "yes", or "do it", but do not assume the message belongs to the same agent unless the meaning supports that.
+    Specialist responsibilities:
+    - `ReminderAgent`: create, list, delete, confirm, cancel, and acknowledge reminders, alarms, schedules, and time-based tasks.
+    - `MemoryAgent`: save, retrieve, list, update, and delete local saved personal memories, such as stored phone numbers, addresses, preferences, and notes.
+    - `TalkAgent`: general chat, public knowledge, writing, weather, latest news, current events, internet/realtime information, and model/web answers.
+    Route public knowledge to `TalkAgent`; route saved/local personal memory to `MemoryAgent`.
+    Global reset detection:
+    - A reset command means the user wants to stop the current conversation, stop speaking, reset all agents, close the machine, be quiet, cancel everything, or return the assistant to idle.
+    - Do not treat ordinary content mentions as reset commands, such as "how do I reset a phone?".
+    - Do not treat cancelling only a specific reminder, memory, or task as a global reset.
+    Help handling:
+    - A help request asks about abilities, responsibilities, commands, usage, or what the assistant can do.
+    - Help responses must be concise, in the user's language, and explain the three specialists plus reset/idle commands.
+    - If the user's request is unclear, briefly say that first, then provide help.
     """
     __states = [
             State(name = 'Idle', on_enter=['on_enter_idle']),
@@ -55,6 +73,11 @@ class AgentManager:
     def __init__(self):
         self.__agents = []
         self.__agent_count = 0
+        self.__last_routed_agent_id = None
+        self.__last_agent_response = ""
+        self.__active_agent_id = None
+        self.__active_agent_open = False
+        self.__recent_dialogue = []
         self.__communicate_channel_tid = CommunicateServer()
         self.__communicate_channel_tid.start(self.__msg_handler)
         self.__text2speach_queue = Queue()
@@ -97,6 +120,34 @@ class AgentManager:
         )
         AgentLogger.debug("AgentManager initialized.")
 
+    def __find_agent_by_websocket(self, websocket):
+        for agent in self.__agents:
+            if agent.get('websocket') == websocket:
+                return agent
+        return None
+
+    def __find_agent_by_name(self, name: str):
+        for agent in self.__agents:
+            if agent.get('name') == name:
+                return agent
+        return None
+
+    def __build_agent_registry_desc(self) -> str:
+        agent_desc_list = []
+        for agent in sorted(self.__agents, key=lambda item: item['id']):
+            agent_desc_list.append(
+                json.dumps(
+                    {
+                        "agent_id": agent["id"],
+                        "name": agent.get("name", "N/A"),
+                        "self_introduction": agent.get("self_introduction", "N/A"),
+                        "status": agent.get("status", "offline"),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return self.SYS_DESC_TEMPLATE + "\nAvailable agent registry:\n" + "\n".join(agent_desc_list)
+
     def __clear_latest_agent_memory(self):
         agent_memory = self.__chat_agent.memory
         m_records = agent_memory.retrieve()
@@ -109,47 +160,271 @@ class AgentManager:
             agent_memory.clear()
             agent_memory.write_records(new_records)
 
-    def __update_sys_desc(self, msg:str):
-        base_msg = BaseMessage.make_assistant_message(role_name="sys", content=msg)
-        self.__chat_agent.update_memory(message = base_msg, role=OpenAIBackendRole.ASSISTANT)
+    def __refresh_agent_registry(self):
+        self.__chat_agent.update_system_message(self.__build_agent_registry_desc(), reset_memory=True)
 
-    def __update_memory(self, name, message):
-        msg = f"{name} says: {message}"
-        base_msg = BaseMessage.make_user_message(role_name = name, content=msg)
-        self.__chat_agent.update_memory(message = base_msg, role=OpenAIBackendRole.USER)
+    def __find_agent_by_id(self, agent_id: int):
+        for agent in self.__agents:
+            if agent.get("id") == agent_id:
+                return agent
+        return None
+
+    def __find_online_agent_by_name(self, name: str):
+        for agent in self.__agents:
+            if (
+                agent.get("name") == name
+                and agent.get("status") == "online"
+                and agent.get("websocket") is not None
+            ):
+                return agent
+        return None
+
+    def __update_agent_memory(self, name, message):
+        msg = f"{name}: {message}"
+        base_msg = BaseMessage.make_assistant_message(role_name=name, content=msg)
+        self.__chat_agent.update_memory(message=base_msg, role=OpenAIBackendRole.ASSISTANT)
+
+    def __append_recent_dialogue(self, role: str, speaker: str, content: str):
+        turn = {
+            "role": role,
+            "speaker": speaker,
+            "content": content,
+        }
+        self.__recent_dialogue.append(turn)
+        self.__recent_dialogue = self.__recent_dialogue[-8:]
+
+    def __format_recent_dialogue(self) -> str:
+        if not self.__recent_dialogue:
+            return "No recent dialogue."
+        lines = []
+        for turn in self.__recent_dialogue[-8:]:
+            lines.append(
+                json.dumps(
+                    {
+                        "role": turn["role"],
+                        "speaker": turn["speaker"],
+                        "content": turn["content"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return "\n".join(lines)
+
+    def __get_last_agent_context(self) -> str:
+        if self.__last_routed_agent_id is None:
+            return "No agent is currently handling an open thread."
+        agent = self.__find_agent_by_id(self.__last_routed_agent_id)
+        if agent is None:
+            return "No agent is currently handling an open thread."
+        return json.dumps(
+            {
+                "agent_id": agent.get("id"),
+                "name": agent.get("name", "N/A"),
+                "status": agent.get("status", "offline"),
+                "last_agent_response": self.__last_agent_response or "",
+            },
+            ensure_ascii=False,
+        )
+
+    def __get_active_agent_context(self) -> str:
+        if self.__active_agent_id is None or not self.__active_agent_open:
+            return "No agent currently has an open user-facing thread."
+        agent = self.__find_agent_by_id(self.__active_agent_id)
+        if agent is None:
+            return "No agent currently has an open user-facing thread."
+        return json.dumps(
+            {
+                "agent_id": agent.get("id"),
+                "name": agent.get("name", "N/A"),
+                "status": agent.get("status", "offline"),
+                "self_introduction": agent.get("self_introduction", "N/A"),
+                "last_agent_response": self.__last_agent_response or "",
+            },
+            ensure_ascii=False,
+        )
+
+    def __update_active_thread(self, agent_id: int, conversation_state: str | None):
+        if conversation_state == "open":
+            self.__active_agent_id = agent_id
+            self.__active_agent_open = True
+        elif conversation_state == "closed":
+            if self.__active_agent_id == agent_id:
+                self.__active_agent_id = None
+                self.__active_agent_open = False
+
+    def __format_agent_status_for_help(self) -> str:
+        agents = []
+        for agent in sorted(self.__agents, key=lambda item: item.get("id", 0)):
+            agents.append(
+                {
+                    "name": agent.get("name", "N/A"),
+                    "status": agent.get("status", "offline"),
+                    "self_introduction": agent.get("self_introduction", "N/A"),
+                }
+            )
+        return json.dumps({"items": agents}, ensure_ascii=False, indent=2)
+
+    def __send_manager_message(self, user_message: str, message: str):
+        self.__append_recent_dialogue("user", "user", user_message)
+        self.__append_recent_dialogue("assistant", "AgentManager", message)
+        self.__last_routed_agent_id = None
+        self.__last_agent_response = message
+        self.__active_agent_id = None
+        self.__active_agent_open = False
+        self.__is_last_session_end = True
+        self.__text2speach_queue.put(utils.prepare_text_for_tts(message))
+        if self.state != 'Speaking':
+            self.start_speaking()
+
+    def __send_help_description(self, user_message: str, unclear: bool = False, help_message: str | None = None):
+        if help_message:
+            self.__send_manager_message(user_message, help_message)
+            return
+
+        HELP_DESCRIPTION_TEMPLATE = """
+        The user said:
+        "{message}"
+
+        The user's request was unclear: {unclear}
+
+        Available specialist agents:
+        {agent_registry}
+
+        Write the help response using the help rules in your system instructions.
+        ```json
+        {{"response_to_user": "<help description>"}}
+        ```
+        """
+        fallback = (
+            "I can help with reminders, saved memories, and general chat. "
+            "ReminderAgent handles time-based reminders. MemoryAgent handles local saved personal memories. "
+            "TalkAgent handles public knowledge, writing, weather, news, and internet information. "
+            "You can also say reset, close the machine, or shut up to return the system to idle."
+        )
+        try:
+            response = self.__chat_agent.step(
+                HELP_DESCRIPTION_TEMPLATE.format(
+                    message=user_message,
+                    unclear=str(unclear).lower(),
+                    agent_registry=self.__format_agent_status_for_help(),
+                )
+            )
+            json_content = utils.extract_json_from_response(response.msg.content)
+            AgentLogger.debug(f"Extracted help description JSON: {json_content}")
+            result_obj = json.loads(json_content)
+            help_message = str(result_obj.get("response_to_user", "")).strip() or fallback
+        except Exception as e:
+            AgentLogger.error(f"Failed to generate help description: {e}")
+            help_message = fallback
+
+        self.__send_manager_message(user_message, help_message)
+
+    def __broadcast_control_command(self, command: str):
+        for agent in self.__agents:
+            websocket = agent.get("websocket")
+            if agent.get("status") != "online" or websocket is None:
+                continue
+            try:
+                websocket.send(json.dumps({"control_command": command}, ensure_ascii=False))
+            except Exception as e:
+                AgentLogger.error(f"Failed to send control command to {agent.get('name', 'N/A')}: {e}")
+
+    def __clear_text_to_speech_queue(self):
+        while not self.__text2speach_queue.empty():
+            try:
+                self.__text2speach_queue.get_nowait()
+            except Exception:
+                break
+
+    def __handle_global_reset_command(self, message: str):
+        AgentLogger.debug(f"Received global reset command: {message}")
+        self.__broadcast_control_command(ControlMsgConst.RESET_AGENTS)
+        self.__active_agent_id = None
+        self.__active_agent_open = False
+        self.__last_routed_agent_id = None
+        self.__last_agent_response = ""
+        self.__recent_dialogue = []
+        self.__is_last_session_end = True
+        self.__text2speak.interrupt()
+        self.__clear_text_to_speech_queue()
+        self.__chat_agent.clear_memory()
+        self.__refresh_agent_registry()
+        if self.state != "Idle":
+            try:
+                self.reset()
+            except Exception as e:
+                AgentLogger.error(f"Failed to reset AgentManager state: {e}")
 
     def __msg_handler(self, websocket):
-        for agent in self.__agents:
-            if agent['websocket'] == websocket:
-                AgentLogger.debug(f"Agent {agent['id']} reconnected.")
-                break
+        agent = self.__find_agent_by_websocket(websocket)
+        if agent is not None:
+            agent['status'] = 'online'
+            AgentLogger.debug(f"Agent {agent['id']} reconnected on existing websocket.")
+            self.__refresh_agent_registry()
         else:
-            AgentLogger.debug("New agent connected.")
-            self.__agent_count += 1
-            agent = {'id': self.__agent_count, 'websocket': websocket}
-            self.__agents.append(agent)
+            AgentLogger.debug("New websocket connected, waiting for agent registration.")
         try:
             for message in websocket:
-                AgentLogger.debug(f"Received message from agent {agent['id']}: {message}")
+                AgentLogger.debug(f"Received agent message: {message}")
                 json_content = json.loads(message)
                 if 'self_introduction' in json_content:
-                    for agent in self.__agents:
-                        if agent['websocket'] == websocket:
-                            agent['self_introduction'] = json_content['self_introduction']
-                            agent['name'] = json_content['name']
-                            agent_desc = f"{{\"agent_id\": {agent['id']}, \"name\": {agent.get('name', 'N/A')}, \"self_introduction\": {agent.get('self_introduction', 'N/A')}}}"
-                            self.__update_sys_desc(agent_desc)
+                    agent_name = json_content.get('name')
+                    agent_intro = json_content.get('self_introduction')
+                    existing_agent = self.__find_agent_by_name(agent_name)
+                    if existing_agent is not None:
+                        existing_agent['websocket'] = websocket
+                        existing_agent['self_introduction'] = agent_intro
+                        existing_agent['name'] = agent_name
+                        existing_agent['status'] = 'online'
+                        agent = existing_agent
+                        AgentLogger.debug(f"Agent {agent['id']} ({agent_name}) is back online.")
+                    else:
+                        self.__agent_count += 1
+                        agent = {
+                            'id': self.__agent_count,
+                            'websocket': websocket,
+                            'self_introduction': agent_intro,
+                            'name': agent_name,
+                            'status': 'online',
+                        }
+                        self.__agents.append(agent)
+                        AgentLogger.debug(f"Registered new agent {agent['id']} ({agent_name}).")
+                    self.__refresh_agent_registry()
                 else:
+                    if agent is None:
+                        AgentLogger.error("Received non-registration message from unknown agent websocket.")
+                        continue
                     # agent_desc = f"{{\"agent_id\": {agent['id']}, \"response\": {json_content['message']}}}"
                     # self.__update_sys_desc(agent_desc)
+                    play_attention_chime = json_content.get('play_attention_chime', False)
+                    if play_attention_chime:
+                        chime_path = os.path.join(
+                            CM.get("raw_voice.file_path"),
+                            CM.get("reminder_audio.attention_chime", "voice_prompt.wav"),
+                        )
+                        utils.play_wav(chime_path)
                     if 'message_list' not in json_content:
-                        self.__update_memory(agent['name'], json_content['message'])
-                        self.__text2speach_queue.put(utils.remove_non_printable(json_content['message']))
+                        self.__update_agent_memory(agent['name'], json_content['message'])
+                        self.__append_recent_dialogue("assistant", agent['name'], json_content['message'])
+                        self.__last_routed_agent_id = agent['id']
+                        self.__last_agent_response = json_content['message']
+                        self.__update_active_thread(agent['id'], json_content.get('conversation_state'))
+                        text = utils.prepare_text_for_tts(json_content['message'])
+                        print(f"Prepared text for TTS: {text}")
+                        self.__text2speach_queue.put(text)
                     elif 'message_list' in json_content:
+                        combined_messages = []
                         for item in json_content['message_list']:
-                            self.__update_memory(agent['name'], item['message'])
-                            self.__text2speach_queue.put(utils.remove_non_printable(item['message']))
-                    if json_content['is_reminder_completed'] == True:
+                            self.__update_agent_memory(agent['name'], item['message'])
+                            self.__append_recent_dialogue("assistant", agent['name'], item['message'])
+                            combined_messages.append(item['message'])
+                            text = utils.prepare_text_for_tts(item['message'])
+                            print(f"Prepared text for TTS: {text}")
+                            self.__text2speach_queue.put(text)
+                        self.__last_routed_agent_id = agent['id']
+                        self.__last_agent_response = "\n".join(combined_messages)
+                        self.__update_active_thread(agent['id'], json_content.get('conversation_state'))
+                    if json_content['is_reminder_completed'] == True or json_content['conversation_state'] == 'closed':
                         self.__is_last_session_end = True
                     elif json_content['is_reminder_completed'] == False:
                         self.__is_last_session_end = False
@@ -158,24 +433,50 @@ class AgentManager:
 
         except ConnectionClosedError as e:
             AgentLogger.debug(f"连接异常关闭 (状态码: {e.code}): {e.reason}")
-            #delete the agent from self.__agents
-            self.__agents = [agent for agent in self.__agents if agent['websocket'] != websocket]
+            agent = self.__find_agent_by_websocket(websocket)
+            if agent is not None:
+                agent['websocket'] = None
+                agent['status'] = 'offline'
+                AgentLogger.debug(f"Agent {agent['id']} ({agent.get('name', 'N/A')}) went offline.")
+                self.__refresh_agent_registry()
 
         # 1006 通常表示客户端异常断开
         except Exception as e:
             AgentLogger.debug(f"Exception on {e}")
-            self.__agents = [agent for agent in self.__agents if agent['websocket'] != websocket]
+            agent = self.__find_agent_by_websocket(websocket)
+            if agent is not None:
+                agent['websocket'] = None
+                agent['status'] = 'offline'
+                AgentLogger.debug(f"Agent {agent['id']} ({agent.get('name', 'N/A')}) went offline because of exception.")
+                self.__refresh_agent_registry()
         AgentLogger.debug(f"Exit __msg_handler")
 
     def __process_msg_from_user(self):
         USER_MSG_TEMPLATE:str = """
-        You have received a new message from the user:
+        You are the router for a multi-agent assistant system.
+        A new user message arrived:
         "{message}"
-        Determine which agent is best suited to handle this request based on their self-introductions and capabilities.
+
+        Recent dialogue context:
+        {recent_dialogue}
+
+        Current open-thread hint:
+        {open_thread_hint}
+
+        Task:
+        Decide one action using your system instructions:
+        - `reset` for global reset/idle/silence commands.
+        - `help` for ability/responsibility/usage questions; include concise help in `response_to_user`.
+        - `unclear` if it cannot be routed; include concise help in `response_to_user`.
+        - `route` for normal tasks; choose one online `agent_id`.
+        Use recent dialogue and the open-thread hint as context, but let clear new intent switch agents.
+
         Always respond in the following format:
         ```json
         {{
-            "agent_id": <agent_id>
+            "action": "<route|reset|help|unclear>",
+            "agent_id": <agent_id if action is route, otherwise null>,
+            "response_to_user": "<help text if action is help or unclear, otherwise empty>"
         }}
         ```
         """
@@ -184,40 +485,73 @@ class AgentManager:
             if msg is not None and msg != "":
                 AgentLogger.debug(f"Received user message: {msg}")
                 try:
-                    response = self.__chat_agent.step(USER_MSG_TEMPLATE.format(message=msg))
+                    response = self.__chat_agent.step(
+                        USER_MSG_TEMPLATE.format(
+                            message=msg,
+                            recent_dialogue=self.__format_recent_dialogue(),
+                            open_thread_hint=self.__get_active_agent_context(),
+                        )
+                    )
                 except Exception as e:
                     AgentLogger.error(f"Error processing user message: {e}")
-                    USER_MSG_ERR="""
-                    Please express "{msg}" with friendly tone in user's language, and output in JSON format.
-                    ```json
-                    {{
-                       "response_to_user":<result in user's language>
-                    }}
-                    ```
-                    """
-                    #May be a problem of latest user message
                     self.__clear_latest_agent_memory()
-                    response = self.__chat_agent.step(USER_MSG_ERR.format(msg=ControlMsgConst.USER_MSG_NOT_CLEAR))
-                    json_content = utils.extract_json_from_response(response.msg.content)
-                    AgentLogger.debug(f"Extracted JSON: {json_content}")
-                    json_obj = json.loads(json_content)
-                    self.__text2speach_queue.put(json_obj.get("response_to_user", ""))
-                    self.start_speaking()
+                    self.__send_help_description(msg, unclear=True)
                     continue
                 # Extract JSON from response
                 json_content = utils.extract_json_from_response(response.msg.content)
                 # Here you would typically parse the JSON and route the message to the appropriate agent
                 AgentLogger.debug(f"Extracted JSON: {json_content}")
-                result_obj = json.loads(json_content)
+                try:
+                    result_obj = json.loads(json_content)
+                except Exception as e:
+                    AgentLogger.error(f"Failed to parse routing result: {e}")
+                    self.__clear_latest_agent_memory()
+                    self.__send_help_description(msg, unclear=True)
+                    continue
+
+                action = str(result_obj.get("action", "route")).strip().lower()
+                if action == "reset":
+                    self.__handle_global_reset_command(msg)
+                    continue
+                if action in {"help", "unclear"}:
+                    self.__send_help_description(
+                        msg,
+                        unclear=action == "unclear",
+                        help_message=str(result_obj.get("response_to_user", "")).strip(),
+                    )
+                    continue
 
                 agent_id = result_obj.get("agent_id")
+                if agent_id is None:
+                    AgentLogger.error("Router did not return an agent_id.")
+                    self.__send_help_description(msg, unclear=True)
+                    continue
                 try:
                     for agent in self.__agents:
-                        if agent['id'] == agent_id:
+                        if agent['id'] == agent_id and agent.get('status') == 'online' and agent.get('websocket') is not None:
+                            self.__append_recent_dialogue("user", "user", msg)
                             agent['websocket'].send(json.dumps({'user_message': msg}, ensure_ascii=False))
+                            self.__last_routed_agent_id = agent_id
                             if self.state != 'Processing':
                                 self.process()
-                                break
+                            break
+                    else:
+                        AgentLogger.error(f"Selected agent {agent_id} is offline or unavailable.")
+                        offline_msg = """
+                        The user said: "{msg}"
+                        Explain briefly in the user's language that the right agent is currently offline and ask them to try again later.
+                        Output in JSON format:
+                        ```json
+                        {{
+                           "response_to_user": "<message in user's language>"
+                        }}
+                        ```
+                        """
+                        response = self.__chat_agent.step(offline_msg.format(msg=msg))
+                        json_content = utils.extract_json_from_response(response.msg.content)
+                        json_obj = json.loads(json_content)
+                        self.__text2speach_queue.put(utils.prepare_text_for_tts(json_obj.get("response_to_user", "")))
+                        self.start_speaking()
                 except Exception as e:
                     AgentLogger.error(f"Error processing user message: {e}")
 

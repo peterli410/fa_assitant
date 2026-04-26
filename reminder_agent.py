@@ -1,4 +1,3 @@
-from sympy import re, true
 from base_proxy import BaseProxy
 from typing import Any
 from camel.agents import ChatAgent
@@ -12,36 +11,48 @@ import json
 from datetime import datetime
 import time
 import logging
+import re
+from control_msg_const import ControlMsgConst
+from reminder_agent_prompts import (
+    ACTIVE_REMINDER_ABSTRACT_TEMPLATE,
+    ACTIVE_REMINDER_CLOSED_TEMPLATE,
+    ACTION_TYPE_TEMPLATES,
+    DELETE_REMINDER_TEMPLATE,
+    DUPLICATE_REMINDER_TEMPLATE,
+    LIST_REMINDERS_TEMPLATE,
+    ONE_SHOT_TEMPLATES,
+    RECURRING_DETAIL_SPECS,
+    RECURRING_DETAIL_TEMPLATE,
+    RECURRING_TYPE_TEMPLATES,
+    REMINDER_CONFIRM_TEMPLATES,
+    REMINDER_TYPE_TEMPLATES,
+    SYS_DESC,
+    UPDATE_REMINDER_TEMPLATE,
+    USER_ACK_CHECKING_TEMPLATE,
+)
 
 class ReminderAgent(BaseProxy):
     __states = [
             State(name='Idle', on_enter=['on_enter_Idle']),
             State(name='Action_Type_Deciding', on_enter=['on_enter_Action_Type_Deciding']),
-            State(name='Action_Type_Not_Decided', on_enter=['on_enter_Action_Type_Not_Decided']),
+            State(name='Action_Type_Waiting', on_enter=['on_enter_Action_Type_Waiting']),
             State(name='Action_Reminder_Deleting', on_enter=['on_enter_Action_Reminder_Deleting']),
             State(name='Action_Reminder_List', on_enter=['on_enter_Action_Reminder_List']),
             State(name='Action_Reminder_Updating', on_enter=['on_enter_Action_Reminder_Updating']),
-            State(name='Basic_Req_Deciding', on_enter=['on_enter_Basic_Req_Deciding']),
-            State(name='Basic_Req_Not_Decided', on_enter=['on_enter_Basic_Req_Not_Decided']),
             State(name='Type_Deciding', on_enter=['on_enter_Type_Deciding']),
-            State(name='Type_Not_Decided', on_enter=['on_enter_Type_Not_Decided']),
+            State(name='Type_Waiting', on_enter=['on_enter_Type_Waiting']),
             State(name='One_Shot_Type_Deciding', on_enter=['on_enter_One_Shot_Type_Deciding']),
-            State(name='One_Shot_Type_Not_Decided', on_enter=['on_enter_One_Shot_Type_Not_Decided']),
+            State(name='One_Shot_Type_Waiting', on_enter=['on_enter_One_Shot_Type_Waiting']),
             State(name='Recurring_Type_Deciding', on_enter=['on_enter_Recurring_Type_Deciding']),
-            State(name='Recurring_Type_Not_Decided', on_enter=['on_enter_Recurring_Type_Not_Decided']),
-            State(name='Recurring_Type_Daily_Deciding', on_enter=['on_enter_Recurring_Type_Daily_Deciding']),
-            State(name='Recurring_Type_Weekly_Deciding', on_enter=['on_enter_Recurring_Type_Weekly_Deciding']),
-            State(name='Recurring_Type_Monthly_Deciding', on_enter=['on_enter_Recurring_Type_Monthly_Deciding']),
-            State(name='Recurring_Type_Yearly_Deciding', on_enter=['on_enter_Recurring_Type_Yearly_Deciding']),
-            State(name='Recurring_Type_Weekly_Not_Decided', on_enter=['on_enter_Recurring_Type_Weekly_Not_Decided']),
-            State(name='Recurring_Type_Monthly_Not_Decided', on_enter=['on_enter_Recurring_Type_Monthly_Not_Decided']),
-            State(name='Recurring_Type_Yearly_Not_Decided', on_enter=['on_enter_Recurring_Type_Yearly_Not_Decided']),
-            State(name='Recurring_Type_Daily_Not_Decided', on_enter=['on_enter_Recurring_Type_Daily_Not_Decided']),
+            State(name='Recurring_Type_Waiting', on_enter=['on_enter_Recurring_Type_Waiting']),
+            State(name='Recurring_Detail_Deciding', on_enter=['on_enter_Recurring_Detail_Deciding']),
+            State(name='Recurring_Detail_Waiting', on_enter=['on_enter_Recurring_Detail_Waiting']),
             State(name='One_Remind_Created', on_enter=['on_enter_One_Remind_Created']),
             State(name='Remind_Wait_For_Confirm', on_enter=['on_enter_Remind_Wait_For_Confirm']),
             State(name='Remind_Confirmed', on_enter=['on_enter_Remind_Confirmed']),
             State(name='Remind_Confirming', on_enter=['on_enter_Remind_Confirming']),
             State(name='Remind_Wait_For_User_Ack', on_enter=['on_enter_Remind_Wait_For_User_Ack']),
+            State(name='Remind_Re_Notifying', on_enter=['on_enter_Remind_Re_Notifying']),
             State(name='Remind_Completed', on_enter=['on_enter_Remind_Completed']),
             State(name='Remind_No_User_Ack', on_enter=['on_enter_Remind_No_User_Ack']),
             State(name='One_Remind_Cancelled', on_enter=['on_enter_One_Remind_Cancelled']),
@@ -51,50 +62,31 @@ class ReminderAgent(BaseProxy):
 
     __transitions = [
             {'trigger':'data_received', 'source':'Idle', 'dest':'Action_Type_Deciding'},
-            {'trigger':'data_lost', 'source':'Action_Type_Deciding', 'dest':'Action_Type_Not_Decided'},
-            {'trigger':'data_received', 'source':'Action_Type_Not_Decided', 'dest':'Action_Type_Deciding'},
             {'trigger':'new_reminder', 'source':'Action_Type_Deciding', 'dest':'Type_Deciding'},
             {'trigger':'delete_reminder', 'source':'Action_Type_Deciding', 'dest':'Action_Reminder_Deleting'},
             {'trigger':'list_reminders', 'source':'Action_Type_Deciding', 'dest':'Action_Reminder_List'},
             {'trigger':'update_reminder', 'source':'Action_Type_Deciding', 'dest':'Action_Reminder_Updating'},
-            {'trigger':'data_lost', 'source':'Action_Type_Deciding', 'dest':'Idle'},
+            {'trigger':'data_lost', 'source':'Action_Type_Deciding', 'dest':'Action_Type_Waiting'},
+            {'trigger':'data_received', 'source':'Action_Type_Waiting', 'dest':'Action_Type_Deciding'},
             {'trigger':'data_completed', 'source':'Action_Reminder_Deleting', 'dest':'Idle'},
             {'trigger':'data_completed', 'source':'Action_Reminder_List', 'dest':'Idle'},
             {'trigger':'data_completed', 'source':'Action_Reminder_Updating', 'dest':'Idle'},
             {'trigger':'data_received', 'source':'Action_Reminder_List', 'dest':'User_Ack_Checking'},
-            {'trigger':'data_lost', 'source':'Basic_Req_Deciding', 'dest':'Basic_Req_Not_Decided'},
-            {'trigger':'data_received', 'source':'Basic_Req_Not_Decided', 'dest':'Basic_Req_Deciding'},
-            {'trigger':'data_completed', 'source':'Basic_Req_Deciding', 'dest':'Type_Deciding'},
-            {'trigger':'data_lost', 'source':'Type_Deciding', 'dest':'Type_Not_Decided'},
-            {'trigger':'data_received', 'source':'Type_Not_Decided', 'dest':'Type_Deciding'},
+            {'trigger':'data_lost', 'source':'Type_Deciding', 'dest':'Type_Waiting'},
+            {'trigger':'data_received', 'source':'Type_Waiting', 'dest':'Type_Deciding'},
             {'trigger':'type_decided_one_shot', 'source':'Type_Deciding', 'dest':'One_Shot_Type_Deciding'},
-            {'trigger':'data_lost', 'source':'One_Shot_Type_Deciding', 'dest':'One_Shot_Type_Not_Decided'},
-            {'trigger':'data_received', 'source':'One_Shot_Type_Not_Decided', 'dest':'One_Shot_Type_Deciding'},
+            {'trigger':'data_lost', 'source':'One_Shot_Type_Deciding', 'dest':'One_Shot_Type_Waiting'},
+            {'trigger':'data_received', 'source':'One_Shot_Type_Waiting', 'dest':'One_Shot_Type_Deciding'},
             {'trigger':'type_decided_recurring', 'source':'Type_Deciding', 'dest':'Recurring_Type_Deciding'},
-            {'trigger':'data_lost', 'source':'Recurring_Type_Deciding', 'dest':'Recurring_Type_Not_Decided'},
-            {'trigger':'data_received', 'source':'Recurring_Type_Not_Decided', 'dest':'Recurring_Type_Deciding'},
-            {'trigger':'recurring_type_decided_daily', 'source':'Recurring_Type_Deciding', 'dest':'Recurring_Type_Daily_Deciding'},
-            {'trigger':'recurring_type_decided_weekly', 'source':'Recurring_Type_Deciding', 'dest':'Recurring_Type_Weekly_Deciding'},
-            {'trigger':'recurring_type_decided_monthly', 'source':'Recurring_Type_Deciding', 'dest':'Recurring_Type_Monthly_Deciding'},
-            {'trigger':'recurring_type_decided_yearly', 'source':'Recurring_Type_Deciding', 'dest':'Recurring_Type_Yearly_Deciding'},
-            {'trigger':'data_lost', 'source':'Recurring_Type_Daily_Deciding', 'dest':'Recurring_Type_Daily_Not_Decided'},
-            {'trigger':'data_received', 'source':'Recurring_Type_Daily_Not_Decided', 'dest':'Recurring_Type_Daily_Deciding'},
-            {'trigger':'data_lost', 'source':'Recurring_Type_Weekly_Deciding', 'dest':'Recurring_Type_Weekly_Not_Decided'},
-            {'trigger':'data_received', 'source':'Recurring_Type_Weekly_Not_Decided', 'dest':'Recurring_Type_Weekly_Deciding'},
-            {'trigger':'data_lost', 'source':'Recurring_Type_Monthly_Deciding', 'dest':'Recurring_Type_Monthly_Not_Decided'},
-            {'trigger':'data_received', 'source':'Recurring_Type_Monthly_Not_Decided', 'dest':'Recurring_Type_Monthly_Deciding'},
-            {'trigger':'data_lost', 'source':'Recurring_Type_Yearly_Deciding', 'dest':'Recurring_Type_Yearly_Not_Decided'},
-            {'trigger':'data_received', 'source':'Recurring_Type_Yearly_Not_Decided', 'dest':'Recurring_Type_Yearly_Deciding'},
+            {'trigger':'data_lost', 'source':'Recurring_Type_Deciding', 'dest':'Recurring_Type_Waiting'},
+            {'trigger':'data_received', 'source':'Recurring_Type_Waiting', 'dest':'Recurring_Type_Deciding'},
+            {'trigger':'recurring_type_decided', 'source':'Recurring_Type_Deciding', 'dest':'Recurring_Detail_Deciding'},
+            {'trigger':'data_lost', 'source':'Recurring_Detail_Deciding', 'dest':'Recurring_Detail_Waiting'},
+            {'trigger':'data_received', 'source':'Recurring_Detail_Waiting', 'dest':'Recurring_Detail_Deciding'},
             {'trigger':'data_completed', 'source':'One_Shot_Type_Deciding', 'dest':'One_Remind_Created'},
-            {'trigger':'data_completed', 'source':'Recurring_Type_Daily_Deciding', 'dest':'One_Remind_Created'},
-            {'trigger':'data_completed', 'source':'Recurring_Type_Weekly_Deciding', 'dest':'One_Remind_Created'},
-            {'trigger':'data_completed', 'source':'Recurring_Type_Monthly_Deciding', 'dest':'One_Remind_Created'},
-            {'trigger':'data_completed', 'source':'Recurring_Type_Yearly_Deciding', 'dest':'One_Remind_Created'},
-            {'trigger':'response_timeout', 'source':'One_Shot_Type_Not_Decided', 'dest':'One_Remind_Cancelled'},
-            {'trigger':'response_timeout', 'source':'Recurring_Type_Daily_Not_Decided', 'dest':'One_Remind_Cancelled'},
-            {'trigger':'response_timeout', 'source':'Recurring_Type_Weekly_Not_Decided', 'dest':'One_Remind_Cancelled'},
-            {'trigger':'response_timeout', 'source':'Recurring_Type_Monthly_Not_Decided', 'dest':'One_Remind_Cancelled'},
-            {'trigger':'response_timeout', 'source':'Recurring_Type_Yearly_Not_Decided', 'dest':'One_Remind_Cancelled'},
+            {'trigger':'data_completed', 'source':'Recurring_Detail_Deciding', 'dest':'One_Remind_Created'},
+            {'trigger':'response_timeout', 'source':'One_Shot_Type_Deciding', 'dest':'One_Remind_Cancelled'},
+            {'trigger':'response_timeout', 'source':'Recurring_Detail_Deciding', 'dest':'One_Remind_Cancelled'},
             {'trigger':'need_confirm', 'source':'One_Remind_Created', 'dest':'Remind_Wait_For_Confirm'},
             {'trigger':'data_received', 'source':'Remind_Wait_For_Confirm', 'dest':'Remind_Confirming'},
             {'trigger':'data_confirmed', 'source':'Remind_Confirming', 'dest':'Remind_Confirmed'},
@@ -104,27 +96,21 @@ class ReminderAgent(BaseProxy):
             {'trigger':'reminder_timeup', 'source':'Remind_Confirmed', 'dest':'Remind_Wait_For_User_Ack'},
             {'trigger':'reminder_timeup', 'source':'Idle', 'dest':'Remind_Wait_For_User_Ack'},
             {'trigger':'reminder_timeup', 'source':'Remind_No_User_Ack', 'dest':'Remind_Wait_For_User_Ack'},
-            {'trigger':'reminder_timeup', 'source':'Remind_Wait_For_User_Ack', 'dest':'Remind_Wait_For_User_Ack'},
+            {'trigger':'reminder_timeup', 'source':'Remind_Wait_For_User_Ack', 'dest':'Remind_Re_Notifying'},
+            {'trigger':'re_notification_sent', 'source':'Remind_Re_Notifying', 'dest':'Remind_Wait_For_User_Ack'},
             {'trigger':'reminder_timeout', 'source':'Remind_No_User_Ack', 'dest':'Remind_No_Ack_Close'},
             {'trigger':'data_received', 'source':'Remind_Wait_For_User_Ack', 'dest':'User_Ack_Checking'},
             {'trigger':'user_acknowledged', 'source':'User_Ack_Checking', 'dest':'Remind_Completed'},
             {'trigger':'user_not_acknowledged', 'source':'User_Ack_Checking', 'dest':'Remind_Wait_For_User_Ack'},
             {'trigger':'user_acknowledged_timeout', 'source':'Remind_Wait_For_User_Ack', 'dest':'Remind_No_User_Ack'},
             {'trigger':'back_to_idle', 'source':['Remind_Completed', 'Remind_Confirmed', 'Remind_No_Ack_Close', 'One_Remind_Cancelled'], 'dest':'Idle'},
+            {'trigger':'force_idle', 'source':'*', 'dest':'Idle'},
     ]
 
     NAME:str = "ReminderAgent"
     SELF_INTRODUCTION = "This is a reminder agent that helps users set reminders for important events or tasks."
 
-    SYS_DESC:str = """
-    You are a reminder agent. A reminder must include at least two elements: when(clear date time is required) and what to do.
-    These reminders can be either one-shot, recording events that occur once, or recurring, capturing events that happen periodically.
-    Please generate response with the same as user's language.
-    Be noted: 
-       1. the response should be concise and to the point. 
-       2. If datetime is included in the response, please interpret it to readable format for example: "2023-03-15 10:00:00Z" should be converted to "March 15, 2023 ten o'clock" in English and "2023年3月15日上午10点" in Chinese.
-
-    """
+    SYS_DESC:str = SYS_DESC
 
     MAX_NOTIFICATION_TIMES = 3
 
@@ -299,8 +285,25 @@ class ReminderAgent(BaseProxy):
         if (data is None or data == ""):
             return
         valid_data = json.loads(data)
+        if valid_data.get("control_command") == ControlMsgConst.RESET_AGENTS:
+            self.__handle_reset_control()
+            return
         self.__msgQueue.put(valid_data.get('user_message'))
         self.data_received()
+
+    def __clear_queue(self, target_queue: queue.Queue):
+        while not target_queue.empty():
+            try:
+                target_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def __handle_reset_control(self):
+        AgentLogger.debug("ReminderAgent received reset control command.")
+        self.__clear_queue(self.__msgQueue)
+        self.__clear_queue(self.__inference_task_list)
+        self.__cleanup_chat_history()
+        self.force_idle()
 
     def __exe_inference(self, handler):
         self.__inference_task_list.put((handler))
@@ -308,7 +311,7 @@ class ReminderAgent(BaseProxy):
     def __data_lost_handler(self, response):
         question = utils.extract_json_from_response(response.msg.content)
         json_obj = json.loads(question)
-        self.send_message(json_obj['question'])
+        self.send_message(json_obj['question'], conversation_state="open")
         self.data_lost()
 
     def __response_timeout_handler(self):
@@ -317,547 +320,389 @@ class ReminderAgent(BaseProxy):
     def __user_acknowledged_timeout_handler(self):
         self.user_acknowledged_timeout()
 
+    def __get_reference_now(self) -> datetime:
+        return datetime.now().replace(second=0, microsecond=0)
+
+    def __extract_one_shot_reminder_rule_based(self, data: str) -> dict | None:
+        if not data:
+            return None
+
+        reference_time = self.__get_reference_now()
+        parsed_date_time = utils.try_parse_relative_datetime(data, reference_time)
+        if not parsed_date_time:
+            return None
+
+        reminder_content = self.__extract_reminder_content(data)
+        if not reminder_content:
+            return None
+
+        return {
+            "date_time": parsed_date_time,
+            "reminder_content": reminder_content,
+            "response_to_user": "",
+        }
+
+    def __extract_reminder_content(self, data: str) -> str:
+        if not data:
+            return ""
+
+        content = data.strip()
+        reminder_clause_match = re.search(
+            r"\b(?:(?:i\s+want\s+to|please)\s+)?(?:remind|reminder)\s+me\s+(?:to\s+)?(.+)",
+            content,
+            flags=re.IGNORECASE,
+        )
+        if reminder_clause_match:
+            content = reminder_clause_match.group(1).strip()
+
+        content = re.sub(
+            r"\s*(?:in|after)\s+\d+\s+(?:minute|minutes|min|mins|hour|hours|day|days|week|weeks)\b.*$",
+            "",
+            content,
+            flags=re.IGNORECASE,
+        )
+        content = re.sub(r"^[\s,.:;-]+|[\s,.:;-]+$", "", content)
+        return content
+
+    def __prompt_with_optional_message(self, base_template: str, data: str | None = None):
+        prompt = base_template.format(message=data) if data else base_template
+        return self.__chat_agent.step(prompt)
+
+    def __load_json_from_response(self, response, context: str) -> dict | None:
+        json_content = utils.extract_json_from_response(response.msg.content)
+        AgentLogger.debug(f"Extracted JSON content for {context}: {json_content}")
+        if not json_content:
+            AgentLogger.error(f"Empty JSON content for {context}")
+            return None
+        try:
+            return json.loads(json_content)
+        except json.JSONDecodeError as e:
+            AgentLogger.error(f"JSON decoding error for {context}: {e}")
+            return None
+
+    def __handle_selection_prompt(
+        self,
+        *,
+        data: str,
+        template_with_message: str,
+        template_without_message: str,
+        context: str,
+        key: str,
+    ) -> tuple[dict | None, Any]:
+        response = self.__prompt_with_optional_message(
+            template_with_message if data else template_without_message,
+            data,
+        )
+        result_obj = self.__load_json_from_response(response, context)
+        if result_obj is None or key not in result_obj:
+            self.__data_lost_handler(response)
+            return None, response
+        return result_obj, response
+
+    def __step_json_prompt(
+        self,
+        prompt: str,
+        context: str,
+        *,
+        data_lost_on_failure: bool = False,
+    ) -> tuple[dict | None, Any]:
+        response = self.__chat_agent.step(prompt)
+        result_obj = self.__load_json_from_response(response, context)
+        if result_obj is None and data_lost_on_failure:
+            self.__data_lost_handler(response)
+        return result_obj, response
+
+    def __step_json_template(
+        self,
+        template: str,
+        context: str,
+        *,
+        data_lost_on_failure: bool = False,
+        **format_kwargs,
+    ) -> tuple[dict | None, Any]:
+        return self.__step_json_prompt(
+            template.format(**format_kwargs),
+            context,
+            data_lost_on_failure=data_lost_on_failure,
+        )
+
     def __handle_Action_Type_Deciding(self):
         data = utils.combine_data_from_queue(self.__msgQueue)
         AgentLogger.debug(f"Data received for action type deciding: {data}")
-        if data is None or data == "":
-            action_type_template = """
-            Combined with previous inputs, determine whether the action type involves listing all reminders, creating a new reminder,
-            updating an existing reminder, deleting a reminder or if the intent is not clear and requires further inquiry.
-            Output the result as below format:
-            ```json
-            {{
-            "action_type": <one of the following digitals,
-               0: Not clear/ not clear enough, 1: list all reminders, 2: create a new reminder, 3: create a reminder but not clear, 4: delete one or more reminders, 5: update a reminder>,
-            "response_to_user": <the response to the user based on the action type>
-            }}
-            ```
-            """
-            response = self.__chat_agent.step(action_type_template)
+        result_obj, _ = self.__handle_selection_prompt(
+            data=data,
+            template_with_message=ACTION_TYPE_TEMPLATES["with_message"],
+            template_without_message=ACTION_TYPE_TEMPLATES["without_message"],
+            context="action type deciding",
+            key="action_type",
+        )
+        if result_obj is None:
+            return
+
+        action_type = int(result_obj["action_type"])
+        if action_type == 0:
+            AgentLogger.debug("Action type can't be decided.")
+            self.send_message(result_obj.get("response_to_user", ""), conversation_state="open")
+            self.data_lost()
+        elif action_type == 1:
+            AgentLogger.debug("Action type is to list all reminders.")
+            self.list_reminders()
+        elif action_type == 2:
+            AgentLogger.debug("Action type is to create a new reminder.")
+            self.__new_reminder = {}
+            self.new_reminder()
+        elif action_type == 3:
+            AgentLogger.debug("Action type is to create a reminder but the information is not clear.")
+            self.send_message(result_obj["response_to_user"], conversation_state="open")
+            self.data_lost()
+        elif action_type == 4:
+            AgentLogger.debug("Action type is to delete a reminder.")
+            self.delete_reminder()
+        elif action_type == 5:
+            AgentLogger.debug("Action type is to update a reminder.")
+            self.update_reminder()
         else:
-            action_type_template = """
-            Here is an input "{message}", combined with previous inputs, determine whether the action type involves listing all reminders, creating a new reminder,
-            updating an existing reminder, deleting a reminder or if the intent is not clear and requires further inquiry.
-            Output the result as below format:
-            ```json
-            {{
-            "action_type": <one of the following digitals,
-               0: Not clear/ not clear enough, 1: list all reminders, 2: create a new reminder, 3: create a reminder but not clear, 4: delete one or more reminders, 5: update a reminder>,
-            "response_to_user": <the response to the user based on the action type>
-            }}
-            ```
-            """
-            response = self.__chat_agent.step(action_type_template.format(message=data))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for action type deciding: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            action_type = int(result_obj["action_type"])
-            if action_type == 0:
-                AgentLogger.debug("Action type can't be decided.")
-                self.send_message(result_obj.get("response_to_user", ""))
-                self.data_lost()
-            elif action_type == 1:
-                AgentLogger.debug("Action type is to list all reminders.")
-                self.list_reminders()
-            elif action_type == 2:
-                AgentLogger.debug("Action type is to create a new reminder.")
-                self.__new_reminder = {}
-                self.new_reminder()
-            elif action_type == 3:
-                AgentLogger.debug("Action type is to create a reminder but the information is not clear.")
-                self.send_message(result_obj["response_to_user"])
-                self.data_lost()
-            elif action_type == 4:
-                AgentLogger.debug("Action type is to delete a reminder.")
-                self.delete_reminder()
-            elif action_type == 5:
-                AgentLogger.debug("Action type is to update a reminder.")
-                self.update_reminder()
-            else:
-                AgentLogger.debug("Action type is not clear.")
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+            AgentLogger.debug("Action type is not clear.")
 
     def __handle_Action_List_Reminders(self):
-        action_list_all_reminders_template = """
-        Today is {datetime} and reminders include expired ones {active_reminders} and on-going ones {ongoing_reminders}. 
-        If the expired ones is not empty, please list them in below format, then ask user for confirmation.
-        ```json
-        {{
-            "response_to_user": <user-friendly presentation of expired reminders>,
-            "need_confirmation": 1
-        }}
-        ```
-        If there are no expired reminders, please list all ongoing reminders:
-        ```json
-        {{
-            "response_to_user": <user-friendly presentation of ongoing reminders>,
-            "need_confirmation": 0
-        }}
-        ```
-        If there are neither expired nor ongoing reminders, please respond with below format:
-        ```json
-        {{
-            "response_to_user": <user-friendly presentation of no reminders>,
-            "need_confirmation": 0
-        }}
-        ```
-        """
         str_reminders = json.dumps(self.__json_obj, ensure_ascii=False)
         str_active_reminders = json.dumps(self.__active_json_obj, ensure_ascii=False)
-        response = self.__chat_agent.step(action_list_all_reminders_template.format(datetime = utils.get_current_timestamp(),
-                                        active_reminders = str_active_reminders, ongoing_reminders=str_reminders))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for action list all reminders: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if result_obj["need_confirmation"] == 1:
-                reminders = result_obj["response_to_user"]
-                self.send_message(reminders)
-            else:
-                self.send_message(result_obj["response_to_user"])
-                self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+        result_obj, _ = self.__step_json_template(
+            LIST_REMINDERS_TEMPLATE,
+            "action list all reminders",
+            datetime=utils.get_current_timestamp(),
+            active_reminders=str_active_reminders,
+            ongoing_reminders=str_reminders,
+        )
+        if result_obj is None:
+            return
+        if result_obj["need_confirmation"] == 1:
+            self.send_message(result_obj["response_to_user"], conversation_state="open")
+        else:
+            self.send_message(result_obj["response_to_user"], conversation_state="closed")
+            self.data_completed()
     
     def __handle_Action_Delete_Reminder(self):
-        action_delete_reminder_template = """
-        The system date time is {date_time} and there are JSON-like description of all reminders: {reminders} in your system, 
-        please combined with user's previous inputs, determine which reminder(s) should be deleted and output them in the format: 
-        ```json 
-        {{
-            "items": [
-                    <id of the reminder to be deleted>, <id of the reminder to be deleted>
-            ],
-            "response_to_user": <your response here>
-        }}
-        ```
-        If you can't determine the reminder to delete, please ask for more information in below format:
-        ```json
-        {{
-            "response_to_user": <Further question>
-        }}
-        ```
-        """
         str_reminders = json.dumps(self.__json_obj, ensure_ascii=False)
-        response = self.__chat_agent.step(action_delete_reminder_template.format(date_time = utils.get_current_timestamp(), reminders=str_reminders))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for action delete reminder: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if "items" not in result_obj:
-                AgentLogger.debug("No items found for deletion.")
-            else:
-                reminder_ids = result_obj["items"]
-                for reminder in self.__json_obj['items'][:]:
-                    if reminder['id'] in reminder_ids:
-                        self.__json_obj['items'].remove(reminder)
-                        AgentLogger.debug(f"Deleted reminder with ID: {reminder['id']}")
-                self.__save_reminder_to_file('reminders.json')
-            self.send_message(result_obj["response_to_user"], True)
-            self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+        result_obj, _ = self.__step_json_template(
+            DELETE_REMINDER_TEMPLATE,
+            "action delete reminder",
+            date_time=utils.get_current_timestamp(),
+            reminders=str_reminders,
+        )
+        if result_obj is None:
+            return
+        if "items" not in result_obj:
+            AgentLogger.debug("No items found for deletion.")
+        else:
+            reminder_ids = result_obj["items"]
+            for reminder in self.__json_obj['items'][:]:
+                if reminder['id'] in reminder_ids:
+                    self.__json_obj['items'].remove(reminder)
+                    AgentLogger.debug(f"Deleted reminder with ID: {reminder['id']}")
+            self.__save_reminder_to_file('reminders.json')
+        self.send_message(result_obj["response_to_user"], True, conversation_state="closed")
+        self.data_completed()
 
     def __handle_Action_Update_Reminder(self):
-        action_update_reminder_template = """
-        The system can't support updating reminders at this time. User can update a reminder by first deleting the old reminder and then creating a new one.
-        Output the result in below format.
-        ```json
-        {{
-            "response_to_user": "<your response here>"
-        }}
-        ```
-        """
-        response = self.__chat_agent.step(action_update_reminder_template)
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for action update reminder: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            self.send_message(result_obj.get("response_to_user", ""))
-            self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-
-    def __handle_Basic_Req_Deciding(self):
-        data = utils.combine_data_from_queue(self.__msgQueue)
-        AgentLogger.debug(f"Data received for processing: {data}")
-        date_time_check_template = """
-        Here is an input "{message}", combined with previous inputs, determine if the requirements are met. If it does, return OK; otherwise, generate a question to make clear.
-        Please output in the format: ```json {{"result": "OK"}} or {{"result": "No", "question": "<your question>"}}   ```
-        """
-        response = self.__chat_agent.step(date_time_check_template.format(message=data))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if result_obj["result"] == "OK":
-                AgentLogger.debug("Data is sufficient for reminder creation.")
-                
-                self.data_completed()
-            else:
-                AgentLogger.debug("Data is insufficient, asking for more information.")
-                self.__data_lost_handler(response)
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-            self.__data_lost_handler(response)
+        result_obj, _ = self.__step_json_prompt(
+            UPDATE_REMINDER_TEMPLATE,
+            "action update reminder",
+        )
+        if result_obj is None:
+            return
+        self.send_message(result_obj.get("response_to_user", ""), conversation_state="closed")
+        self.data_completed()
 
     def __handle_Type_Deciding(self):
         data = utils.combine_data_from_queue(self.__msgQueue)
-        if data is not "":
-            AgentLogger.debug(f"Data received for type deciding: {data}")
-            reminder_type_template = """
-            Here is an input "{message}" and combine the context to determine if it is a one-shot reminder or a recurring reminder. If it is a one-shot reminder, output ```json {{"reminder_type": "one-shot"}} ```. If it is a recurring reminder, output ```json {{"reminder_type": "recurring"}} ```.
-            Otherwise, ask for more information.
-            """
-            response = self.__chat_agent.step(reminder_type_template.format(message=data))
-        else:
-            reminder_type_template = """
-            Combine the context to determine if it is a one-shot reminder or a recurring reminder. If it is a one-shot reminder, output ```json {{"reminder_type": "one-shot"}} ```. If it is a recurring reminder, output ```json {{"reminder_type": "recurring"}} ```.
-            Otherwise, ask for more information.
-            """
-            response = self.__chat_agent.step(reminder_type_template)
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for type deciding: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            match result_obj["reminder_type"]:
-                case "one-shot":
-                    AgentLogger.debug("Determined as one-shot reminder.")
-                    self.__new_reminder['reminder_type'] = 'one-shot'
-                    self.type_decided_one_shot()
-                case "recurring":
-                    AgentLogger.debug("Determined as recurring reminder.")
-                    self.__new_reminder['reminder_type'] = 'recurring'
-                    self.type_decided_recurring()
-                case _:
-                    AgentLogger.debug("Could not determine reminder type, waiting for more data.")
-                    self.__data_lost_handler(response)
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-            self.__data_lost_handler(response)
+        AgentLogger.debug(f"Data received for type deciding: {data}")
+        result_obj, response = self.__handle_selection_prompt(
+            data=data,
+            template_with_message=REMINDER_TYPE_TEMPLATES["with_message"],
+            template_without_message=REMINDER_TYPE_TEMPLATES["without_message"],
+            context="type deciding",
+            key="reminder_type",
+        )
+        if result_obj is None:
+            return
+
+        match result_obj["reminder_type"]:
+            case "one-shot":
+                AgentLogger.debug("Determined as one-shot reminder.")
+                self.__new_reminder['reminder_type'] = 'one-shot'
+                self.type_decided_one_shot()
+            case "recurring":
+                AgentLogger.debug("Determined as recurring reminder.")
+                self.__new_reminder['reminder_type'] = 'recurring'
+                self.type_decided_recurring()
+            case _:
+                AgentLogger.debug("Could not determine reminder type, waiting for more data.")
+                self.__data_lost_handler(response)
 
     def __handle_Recurring_Type_Deciding(self):
         data = utils.combine_data_from_queue(self.__msgQueue)
-        if data is not "":
-            AgentLogger.debug(f"Data received for recurring type deciding: {data}")
-            recurring_type_template = """
-            Based on the input "{message}" and combine the context to determine the recurring type if it is a daily, weekly, monthly, or yearly recurring reminder.
-            Output "daily", "weekly", "monthly" or "yearly". Otherwise, ask for more information.
-            Please output in the format: ```json {{"recurring_type": "daily"}} or {{"recurring_type": "weekly"}} or {{"recurring_type": "monthly"}} or {{"recurring_type": "yearly"}} ```
-            """
-            response = self.__chat_agent.step(recurring_type_template.format(message=data))
-        else:
-            recurring_type_template = """
-            Combine the context to determine the recurring type if it is a daily, weekly, monthly, or yearly recurring reminder.
-            Output "daily", "weekly", "monthly" or "yearly". Otherwise, ask for more information.
-            Please output in the format: ```json {{"recurring_type": "daily"}} or {{"recurring_type": "weekly"}} or {{"recurring_type": "monthly"}} or {{"recurring_type": "yearly"}} ```
-            """
-            response = self.__chat_agent.step(recurring_type_template)
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for recurring type deciding: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            match result_obj["recurring_type"]:
-                case "daily":
-                    AgentLogger.debug("Determined as daily recurring reminder.")
-                    self.__new_reminder['recurring_type'] = 'daily'
-                    self.recurring_type_decided_daily()
-                case "weekly":
-                    AgentLogger.debug("Determined as weekly recurring reminder.")
-                    self.__new_reminder['recurring_type'] = 'weekly'
-                    self.recurring_type_decided_weekly()
-                case "monthly":
-                    AgentLogger.debug("Determined as monthly recurring reminder.")
-                    self.__new_reminder['recurring_type'] = 'monthly'
-                    self.recurring_type_decided_monthly()
-                case "yearly":
-                    AgentLogger.debug("Determined as yearly recurring reminder.")
-                    self.__new_reminder['recurring_type'] = 'yearly'
-                    self.recurring_type_decided_yearly()
-                case _:
-                    AgentLogger.debug("Could not determine recurring reminder type, waiting for more data.")
-                    self.__data_lost_handler(response)
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-            self.__data_lost_handler(response)
+        AgentLogger.debug(f"Data received for recurring type deciding: {data}")
+        result_obj, response = self.__handle_selection_prompt(
+            data=data,
+            template_with_message=RECURRING_TYPE_TEMPLATES["with_message"],
+            template_without_message=RECURRING_TYPE_TEMPLATES["without_message"],
+            context="recurring type deciding",
+            key="recurring_type",
+        )
+        if result_obj is None:
+            return
 
-    def __handle_Recurring_Type_Daily_Deciding(self):
-        data = utils.combine_data_from_queue(self.__msgQueue)
-        AgentLogger.debug(f"Data received for recurring daily type deciding: {data}")
-        if data is not "":
-            time_extraction_template = """
-            This is a daily reminder. Based on the input "{message}" and combine the context to make clear 2 necessaries: the time in the 24h-style and the reminder content in below format:
-            ```json
-            {{"time": <HH:MM>, "reminder_content": "<reminder content>"}}
-            ```
-            If the input short any one of the necessaries, generate a question to ask the user in below format:
-            ``` json
-            {{"response_to_user": <your question>}}
-            ```
-            """
-            response = self.__chat_agent.step(time_extraction_template.format(message=data))
-        else:
-            time_extraction_template = """
-            Combine the context to make clear 2 necessaries: the time in the 24h-style and the reminder content in below format:
-            ```json
-            {{"time": <HH:MM>, "reminder_content": "<reminder content>"}}
-            ```
-            If the input short any one of the necessaries, generate a question to ask the user in below format:
-            ``` json
-            {{"response_to_user": <your question>}}
-            ```
-            """
-            response = self.__chat_agent.step(time_extraction_template)
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for daily recurring type deciding: {json_content}")
-        try:
-            json_object = json.loads(json_content)
-            if "response_to_user" in json_object:
-                AgentLogger.debug(f"Response to user: {json_object['response_to_user']}")
-                self.send_message(json_object['response_to_user'])
-                self.data_lost()
-            else:
-                AgentLogger.debug("Extracted time format is valid.")
-                self.__new_reminder['id'] = utils.generate_unique_id()
-                self.__new_reminder['time'] = json_object['time']
-                self.__new_reminder['reminder_content'] = json_object['reminder_content']
-                self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-            self.__data_lost_handler(response)
+        match result_obj["recurring_type"]:
+            case "daily" | "weekly" | "monthly" | "yearly":
+                AgentLogger.debug(f"Determined as {result_obj['recurring_type']} recurring reminder.")
+                self.__new_reminder['recurring_type'] = result_obj["recurring_type"]
+                self.recurring_type_decided()
+            case _:
+                AgentLogger.debug("Could not determine recurring reminder type, waiting for more data.")
+                self.__data_lost_handler(response)
 
-    def __handle_Recurring_Type_Weekly_Deciding(self):
-        data = utils.combine_data_from_queue(self.__msgQueue)
-        AgentLogger.debug(f"Data received for recurring weekly type deciding: {data}")
-        if data is not "":
-            weekly_extraction_template = """
-            This is a weekly reminder. Based on the input "{message}" and combine the context to make clear 3 necessary points: day of week, time and reminder content.
-            If the input short any one of the necessaries, please ask for clarification in below format:
-            ``` json
-            {{"response_to_user": <your question>}}
-            ```
-            Otherwise output the day of the week, the time in the 24h-style and the reminder content in below format:
-            ```json 
-            {{"day_of_week": "<day, one of [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday]>", "time": <HH:MM>, "reminder_content": "<reminder content>"}}
-            ```
-            For example: user's input is "Remind me to call mom on Monday", and it shorts of extracting the time, so the output should include a clarification question like "What time should I remind you to call mom on Monday?"
-            """
-            response = self.__chat_agent.step(weekly_extraction_template.format(message=data))
-        else:
-            weekly_extraction_template = """
-            This is a weekly reminder. Combine the context to make clear 3 necessary points: day of week, time and reminder content.
-            If the input short any one of the necessaries, please ask for clarification in below format:
-            ``` json
-            {{"response_to_user": <your question>}}
-            ```
-            Otherwise output the day of the week, the time in the 24h-style and the reminder content in below format:
-            ```json 
-            {{"day_of_week": "<day, one of [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday]>", "time": <HH:MM>, "reminder_content": "<reminder content>"}}
-            ```
-            For example: user's input is "Remind me to call mom on Monday", and it shorts of extracting the time, so the output should include a clarification question like "What time should I remind you to call mom on Monday?"
-            """
-            response = self.__chat_agent.step(weekly_extraction_template)
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for weekly recurring type deciding: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if "response_to_user" in result_obj:
-                AgentLogger.debug(f"Response to user: {result_obj['response_to_user']}")
-                self.send_message(result_obj['response_to_user'])
-                self.data_lost()
-            else:
-                AgentLogger.debug("Extracted day and time format is valid.")
-                self.__new_reminder['id'] = utils.generate_unique_id()
-                self.__new_reminder['day_of_week'] = result_obj['day_of_week']
-                self.__new_reminder['time'] = result_obj['time']
-                self.__new_reminder['reminder_content'] = result_obj['reminder_content']
-                self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-            self.__data_lost_handler(response)
+    def __handle_Recurring_Detail_Deciding(self):
+        recurring_type = self.__new_reminder.get('recurring_type')
+        AgentLogger.debug(f"Handling recurring detail deciding for type: {recurring_type}")
+        spec = RECURRING_DETAIL_SPECS.get(recurring_type)
+        if spec is None:
+            AgentLogger.error(f"Unsupported recurring reminder type: {recurring_type}")
+            self.send_message("I couldn't determine the recurring schedule type. Please try again.", conversation_state="open")
+            self.data_lost()
+            return
 
-    def __handle_Recurring_Type_Monthly_Deciding(self):
-        data = utils.combine_data_from_queue(self.__msgQueue)
-        AgentLogger.debug(f"Data received for recurring monthly type deciding: {data}")
-        if data is not "":
-            monthly_extraction_template = """
-            This is a monthly reminder. Based on the input "{message}" and combine the context to make clear 3 necessaries: day of the month, the time in 24h-style and the reminder content
-            in the format: ```json {{"day_of_month": "DD", "time": <HH:MM>, "reminder_content": "<reminder content>"}} ```
-            If the input short any one of the necessaries (such as missing date time), generate a question to ask the user in the format: ``` json {{"response_to_user": <your question>}} ```.
-            """
-            response = self.__chat_agent.step(monthly_extraction_template.format(message=data))
-        else:
-            monthly_extraction_template = """
-            This is a monthly reminder. Combine the context to make clear 3 necessaries: day of the month, the time in 24h-style and the reminder content.
-            in the format: ```json {{"day_of_month": "DD", "time": <HH:MM>, "reminder_content": "<reminder content>"}} ```
-            If the input short any one of the necessaries (such as missing date time), generate a question to ask the user in the format: ``` json {{"response_to_user": <your question>}} ```.
-            """
-            response = self.__chat_agent.step(monthly_extraction_template)
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for monthly recurring type deciding: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if "response_to_user" in result_obj:
-                AgentLogger.debug(f"Response to user: {result_obj['response_to_user']}")
-                self.send_message(result_obj['response_to_user'])
-                self.data_lost()
-            else:
-                AgentLogger.debug("Extracted day of month and time format is valid.")
-                self.__new_reminder['id'] = utils.generate_unique_id()
-                self.__new_reminder['day_of_month'] = result_obj['day_of_month']
-                self.__new_reminder['time'] = result_obj['time']
-                self.__new_reminder['reminder_content'] = result_obj["reminder_content"]
-                self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-            self.__data_lost_handler(response)
+        self.__handle_recurring_detail_extraction(spec)
 
-    def __handle_Recurring_Type_Yearly_Deciding(self):
+    def __handle_recurring_detail_extraction(self, spec: dict):
         data = utils.combine_data_from_queue(self.__msgQueue)
-        AgentLogger.debug(f"Data received for recurring yearly type deciding: {data}")
-        if data is not "":
-            yearly_extraction_template = """
-            This is a yearly reminder. Based on the input "{message}" and combine the context to make clear 4 necessaries: the month, the day, the time in 24h-style and the reminder content in below format:
-            ```json {{"month": <MM>, "day": <DD>, "time": <HH:MM>, "reminder_content": "<reminder content>"}} ```
-            If the input short any one of the necessaries, generate a question to ask the user in below format.
-            ``` json {{"response_to_user": <your question>}} ```
-            """
-            response = self.__chat_agent.step(yearly_extraction_template.format(message=data))
-        else:
-            yearly_extraction_template = """
-            This is a yearly reminder. Combine the context to make clear 4 necessaries: the month, the day, the time in 24h-style and the reminder content in below format:
-            ```json {{"month": <MM>, "day": <DD>, "time": <HH:MM>, "reminder_content": "<reminder content>"}} ```
-            If the input short any one of the necessaries, generate a question to ask the user in below format.
-            ``` json {{"response_to_user": <your question>}} ```
-            """
-            response = self.__chat_agent.step(yearly_extraction_template.format(message=data))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for yearly recurring type deciding: {json_content}")
+        AgentLogger.debug(
+            f"Data received for recurring {spec['label']} detail deciding: {data}"
+        )
+
+        prompt = RECURRING_DETAIL_TEMPLATE.format(
+            label=spec['label'],
+            input_prefix=f'Based on the input "{data}" and ' if data else '',
+            required_points=spec['required_points'],
+            output_schema=spec['output_schema'],
+            examples=spec['examples'],
+        )
+        result_obj, response = self.__step_json_prompt(
+            prompt,
+            f"recurring {spec['label']} detail deciding",
+        )
+        if result_obj is None:
+            self.__data_lost_handler(response)
+            return
+        if "response_to_user" in result_obj:
+            AgentLogger.debug(f"Response to user: {result_obj['response_to_user']}")
+            self.send_message(result_obj['response_to_user'], conversation_state="open")
+            self.data_lost()
+            return
         try:
-            result_obj = json.loads(json_content)
-            if "response_to_user" in result_obj:
-                AgentLogger.debug(f"Response to user: {result_obj['response_to_user']}")
-                self.send_message(result_obj['response_to_user'])
-                self.data_lost()
-            else:
-                AgentLogger.debug("Extracted month, day, and time format is valid.")
-                self.__new_reminder['id'] = utils.generate_unique_id()
-                self.__new_reminder['month'] = result_obj['month']
-                self.__new_reminder['day'] = result_obj['day']
-                self.__new_reminder['time'] = result_obj['time']
-                self.__new_reminder['reminder_content'] = result_obj['reminder_content']
-                self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+            self.__new_reminder['id'] = utils.generate_unique_id()
+            for field in spec['fields']:
+                self.__new_reminder[field] = result_obj[field]
+            self.data_completed()
+        except KeyError as e:
+            AgentLogger.error(f"Recurring detail extraction error: {e}")
             self.__data_lost_handler(response)
 
     def __handle_One_Shot_Type_Deciding(self):
         data = utils.combine_data_from_queue(self.__msgQueue)
         AgentLogger.debug(f"Data received for one-shot type deciding: {data}")
-        if data is not "":
-            date_time_extraction_template = """
-            Now is {current_time}. This is a kind of one-shot reminder, and its datetime must be given explicitly and behind current time. Based on the input "{message}" and combine the context to extract the datetime and the reminder content in the format:
-            ```json {{"date_time": <YYYY-MM-DD HH:MM>, "reminder_content": <reminder content>, "response_to_user": <response>}} ```. 
-            If the input is unclear, ask for more information in the format
-            ``` json {{"response_to_user": <your question>}} ```.
-            for example: the input is "Remind me to buy milk for tomorrow", since it does not specify a time, you could ask:
-            ``` json {{"response_to_user": "What time should I remind you to buy milk?"}} ```.
-            """ 
-            response = self.__chat_agent.step(date_time_extraction_template.format(current_time=utils.get_current_timestamp(), message=data))
-        else:
-            date_time_extraction_template = """
-            Now is {current_time}. This is a kind of one-shot reminder, and its datetime must be given explicitly and behind current time. Combine the context to extract the datetime and the reminder content in the format: 
-            ```json {{"date_time": <YYYY-MM-DD HH:MM>, "reminder_content": <reminder content>, "response_to_user": <response>}} ``` . 
-            If the input is unclear, ask for more information in the format:
-            ``` json {{"response_to_user": <your question>}} ```.
-            for example: from the context, you got the reminder is "Remind me to buy milk for tomorrow", since it does not specify a time, you could ask:
-            ``` json {{"response_to_user": "What time should I remind you to buy milk?"}} ```.
-            """ 
-            response = self.__chat_agent.step(date_time_extraction_template.format(current_time=utils.get_current_timestamp()))
+        reference_time = self.__get_reference_now()
+        parsed_relative_date_time = utils.try_parse_relative_datetime(data, reference_time) if data else None
+        rule_based_result = self.__extract_one_shot_reminder_rule_based(data)
+        if rule_based_result is not None:
+            AgentLogger.debug(f"Rule-based one-shot extraction succeeded: {rule_based_result}")
+            self.__new_reminder['id'] = utils.generate_unique_id()
+            self.__new_reminder['date_time'] = rule_based_result['date_time']
+            self.__new_reminder['reminder_content'] = rule_based_result['reminder_content']
+            self.data_completed()
+            return
 
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for one-shot type deciding: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if 'date_time' not in result_obj:
-                self.data_lost()
-                self.send_message(result_obj.get("response_to_user", ""))
-                return
-            date_time_match = result_obj['date_time']
-            reminder_content = result_obj['reminder_content']
-            AgentLogger.debug(f"Extracted date and time: {date_time_match}, reminder content: {reminder_content}")
-            if not utils.is_valid_date_time_format(date_time_match):
-                AgentLogger.debug("Extracted date and time format is invalid, asking for more information.")
-                self.data_lost()
-                self.send_message(result_obj.get("response_to_user", ""))
-            else:
-                AgentLogger.debug("Extracted date and time format is valid.")
-                self.__new_reminder['id'] = utils.generate_unique_id()
-                self.__new_reminder['date_time'] = date_time_match
-                self.__new_reminder['reminder_content'] = reminder_content
-                self.data_completed()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+        if data:
+            result_obj, _ = self.__step_json_template(
+                ONE_SHOT_TEMPLATES["with_message"],
+                "one-shot type deciding",
+                current_time=utils.get_current_timestamp(),
+                message=data,
+            )
+        else:
+            result_obj, _ = self.__step_json_template(
+                ONE_SHOT_TEMPLATES["without_message"],
+                "one-shot type deciding",
+                current_time=utils.get_current_timestamp(),
+            )
+        if result_obj is None:
             self.data_lost()
+            return
+        if 'date_time' not in result_obj:
+            self.data_lost()
+            self.send_message(result_obj.get("response_to_user", ""), conversation_state="open")
+            return
+        date_time_match = result_obj['date_time']
+        reminder_content = result_obj['reminder_content']
+        if parsed_relative_date_time and date_time_match != parsed_relative_date_time:
+            AgentLogger.debug(
+                f"Overriding model relative datetime {date_time_match} with parsed value {parsed_relative_date_time}."
+            )
+            date_time_match = parsed_relative_date_time
+        AgentLogger.debug(f"Extracted date and time: {date_time_match}, reminder content: {reminder_content}")
+        if not utils.is_valid_date_time_format(date_time_match):
+            AgentLogger.debug("Extracted date and time format is invalid, asking for more information.")
+            self.data_lost()
+            self.send_message(result_obj.get("response_to_user", ""), conversation_state="open")
+        else:
+            AgentLogger.debug("Extracted date and time format is valid.")
+            self.__new_reminder['id'] = utils.generate_unique_id()
+            self.__new_reminder['date_time'] = date_time_match
+            self.__new_reminder['reminder_content'] = reminder_content
+            self.data_completed()
 
     def __handle_reminder_created(self):
         AgentLogger.debug(f"Reminder created with data: {self.__new_reminder}")
-        repeated_or_similar_reminder_checking_template = """
-        Based on the reminder content "{reminder_content}", determine if this reminder "{new_reminder}" is a duplicate of or similar to any existing reminders. 
-        If it is, output "duplicate" and generate a question to clarify the details. If it is not, output "valid" and generate response to notify the user the reminder has been created successfully.
-        Please output in the format:
-        ```json {{"status": <"duplicated" or "valid">, "response_to_user": <response to user in the style of talking>}} ```
-        """
-        response = self.__chat_agent.step(repeated_or_similar_reminder_checking_template.format(reminder_content=json.dumps(self.__json_obj, ensure_ascii=False), new_reminder=json.dumps(self.__new_reminder, ensure_ascii=False)))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for duplicate checking: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if result_obj["status"] == "duplicated":
-                AgentLogger.debug("Reminder is a duplicate, notifying user.")
-                self.need_confirm()
-                self.send_message(result_obj["response_to_user"])
-            else:
-                self.data_confirmed()
-                self.send_message(result_obj["response_to_user"], True)
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+        result_obj, _ = self.__step_json_template(
+            DUPLICATE_REMINDER_TEMPLATE,
+            "duplicate checking",
+            reminder_content=json.dumps(self.__json_obj, ensure_ascii=False),
+            new_reminder=json.dumps(self.__new_reminder, ensure_ascii=False),
+        )
+        if result_obj is None:
+            return
+        if result_obj["status"] == "duplicated":
+            AgentLogger.debug("Reminder is a duplicate, notifying user.")
+            self.need_confirm()
+            self.send_message(result_obj["response_to_user"], conversation_state="open")
+        else:
+            self.data_confirmed()
+            self.send_message(result_obj["response_to_user"], True, conversation_state="closed")
 
     def __handle_reminder_confirming(self):
         data = utils.combine_data_from_queue(self.__msgQueue)
-        if data is not "":
-            user_response_check_template = """
-            Based on user's response {user_response}, determine if the reminder is valid invalid or need user further clarification.
-            Please output in the format: ```json {{"status": <"valid","invalid" or "need_clarification">, "response_to_user": <response to user>}} ```
-            """
-            response = self.__chat_agent.step(user_response_check_template.format(user_response=data))
+        if data:
+            result_obj, _ = self.__step_json_template(
+                REMINDER_CONFIRM_TEMPLATES["with_message"],
+                "reminder confirming",
+                user_response=data,
+            )
         else:
-            user_response_check_template = """
-            Combine context from the user's previous messages, determine if the reminder is valid.
-            Please output in the format: ```json {{"status": <"valid" or "invalid">, "response_to_user": <response to user>}} ```
-            """
-            response = self.__chat_agent.step(user_response_check_template)
-        AgentLogger.debug(f"User response check result: {response.msg.content}")
-        json_content = utils.extract_json_from_response(response.msg.content)
-        try:
-            result_obj = json.loads(json_content)
-            if result_obj["status"] == "valid":
-                self.data_confirmed()
-                self.send_message(result_obj["response_to_user"], True)
-            elif result_obj["status"] == "need_clarification":
-                self.need_confirm()
-                self.send_message(result_obj["response_to_user"], False)
-            else:
-                self.user_cancelled()
-                self.send_message(result_obj["response_to_user"], False)
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
-
-    def __handle_reminder_cancelled(self):
-        self.__cleanup_chat_history()
-        self.back_to_idle()
+            result_obj, _ = self.__step_json_prompt(
+                REMINDER_CONFIRM_TEMPLATES["without_message"],
+                "reminder confirming",
+            )
+        if result_obj is None:
+            return
+        if result_obj["status"] == "valid":
+            self.data_confirmed()
+            self.send_message(result_obj["response_to_user"], True, conversation_state="closed")
+        elif result_obj["status"] == "need_clarification":
+            self.need_confirm()
+            self.send_message(result_obj["response_to_user"], False, conversation_state="open")
+        else:
+            self.user_cancelled()
+            self.send_message(result_obj["response_to_user"], False, conversation_state="closed")
 
     def __handle_reminder_confirmed(self):
         AgentLogger.debug("User confirmed the reminder.")
@@ -869,45 +714,35 @@ class ReminderAgent(BaseProxy):
 
     def __handle_reminder_wait_for_user_ack(self):
         AgentLogger.debug("Waiting for user acknowledgment of the reminder.")
-        active_reminder_abstract_template = """
-        Based on the active reminders "{active_reminders}", Please output only reminder content in a friendly tone without including date time.
-        Please output in the format: ```json {{"reminder_message":[<your reminder message>]}} ```
-        """
-        response = self.__chat_agent.step(active_reminder_abstract_template.format(active_reminders=json.dumps(self.__active_json_obj, ensure_ascii=False)))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for active reminder messages: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            for message in result_obj.get("reminder_message", []):
-                self.send_message(message, False)
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+        result_obj, _ = self.__step_json_template(
+            ACTIVE_REMINDER_ABSTRACT_TEMPLATE,
+            "active reminder messages",
+            active_reminders=json.dumps(self.__active_json_obj, ensure_ascii=False),
+        )
+        if result_obj is None:
+            return
+        for message in result_obj.get("reminder_message", []):
+            self.send_message(message, False, play_attention_chime=True, conversation_state="open")
+
+    def __handle_remind_re_notifying(self):
+        AgentLogger.debug("Re-notifying the active reminder.")
+        self.__handle_reminder_wait_for_user_ack()
+        self.re_notification_sent()
     
     def __handle_reminder_completed(self):
         AgentLogger.debug("User acknowledged the reminder successfully.")
-        active_reminder_closed = """
-        Based on the active reminders "{active_reminders}", generate a summary of the completed reminders to notify the user.
-        please output in the format: ```json {{"response_to_user":<your summary>}} ```
-        """
-        response = self.__chat_agent.step(active_reminder_closed.format(active_reminders=json.dumps(self.__active_json_obj, ensure_ascii=False)))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for closed reminder messages: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            self.send_message(result_obj["response_to_user"], True)
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+        result_obj, _ = self.__step_json_template(
+            ACTIVE_REMINDER_CLOSED_TEMPLATE,
+            "closed reminder messages",
+            active_reminders=json.dumps(self.__active_json_obj, ensure_ascii=False),
+        )
+        if result_obj is not None:
+            self.send_message(result_obj["response_to_user"], True, conversation_state="closed")
 
         for reminder in self.__active_json_obj['items'][:]:
             self.__active_json_obj['items'].remove(reminder)
         self.__cleanup_chat_history()
         self.back_to_idle()
-
-    def __handle_reminder_timeout(self):
-        AgentLogger.debug("User did not acknowledge the reminder in time.")
-        '''        Remove all the reminders from active reminders.        '''
-        for reminder in self.__active_json_obj.get('items', []):
-            self.__active_json_obj['remain_times'] = self.__active_json_obj.get('remain_times', 0) - 1
 
     def __handle_One_Remind_Cancelled(self):
         AgentLogger.debug("Handling One_Remind_Cancelled state.")
@@ -922,88 +757,51 @@ class ReminderAgent(BaseProxy):
     def __handle_User_Ack_Checking(self):
         AgentLogger.debug("Handling User_Ack_Checking state.")
         data = utils.combine_data_from_queue(self.__msgQueue)
-        user_ack_checking_template = """
-        Based on user input "{message}" and context, determine if the user acknowledges the reminder or not. Output in the format: 
-        ```json {{"user_acknowledged": <1: true, 2: false>}} ```
-        """
-        response = self.__chat_agent.step(user_ack_checking_template.format(message=data))
-        json_content = utils.extract_json_from_response(response.msg.content)
-        AgentLogger.debug(f"Extracted JSON content for user acknowledgment: {json_content}")
-        try:
-            result_obj = json.loads(json_content)
-            if result_obj["user_acknowledged"] == 1:
-                self.__clear_active_reminders()
-                self.user_acknowledged()
-            else:
-                self.user_not_acknowledged()
-        except json.JSONDecodeError as e:
-            AgentLogger.error(f"JSON decoding error: {e}")
+        result_obj, _ = self.__step_json_template(
+            USER_ACK_CHECKING_TEMPLATE,
+            "user acknowledgment",
+            message=data,
+        )
+        if result_obj is None:
+            return
+        if result_obj["user_acknowledged"] == 1:
+            self.__clear_active_reminders()
+            self.user_acknowledged()
+        else:
+            self.user_not_acknowledged()
 
     def __cleanup_chat_history(self):
         self.__chat_agent.clear_memory()
         AgentLogger.debug("Chat history cleared.")
 
-    def on_enter_Basic_Req_Deciding(self):
-        AgentLogger.debug("Entering Basic_Req_Deciding state.")
-        self.__exe_inference(self.__handle_Basic_Req_Deciding)
-
-    def on_enter_Basic_Req_Not_Decided(self):
-        AgentLogger.debug("Entering Basic_Req_Not_Decided state. Waiting for more data.")
-    
     def on_enter_Type_Deciding(self):
         AgentLogger.debug("Entering Type_Deciding state.")
         # Further implementation for Type_Deciding can be added here
         self.__exe_inference(self.__handle_Type_Deciding)
-    
-    def on_enter_Type_Not_Decided(self):
-        AgentLogger.debug("Entering Type_Not_Decided state. Waiting for more data.")
+
+    def on_enter_Type_Waiting(self):
+        AgentLogger.debug("Entering Type_Waiting state.")
 
     def on_enter_Recurring_Type_Deciding(self):
         AgentLogger.debug("Entering Recurring_Type_Deciding state.")
         self.__exe_inference(self.__handle_Recurring_Type_Deciding)
 
-    def on_enter_Recurring_Type_Not_Decided(self):
-        AgentLogger.debug("Entering Recurring_Type_Not_Decided state. Waiting for more data.")
+    def on_enter_Recurring_Type_Waiting(self):
+        AgentLogger.debug("Entering Recurring_Type_Waiting state.")
 
-    def on_enter_Recurring_Type_Daily_Deciding(self):
-        AgentLogger.debug("Entering Recurring_Type_Daily_Deciding state.")
-        self.__exe_inference(self.__handle_Recurring_Type_Daily_Deciding)
+    def on_enter_Recurring_Detail_Deciding(self):
+        AgentLogger.debug("Entering Recurring_Detail_Deciding state.")
+        self.__exe_inference(self.__handle_Recurring_Detail_Deciding)
 
-    def on_enter_Recurring_Type_Daily_Not_Decided(self):
-        AgentLogger.debug("Entering Recurring_Type_Daily_Not_Decided state. Waiting for more data.")
-        # threading.Timer(self.RESPONSE_TIMEOUT, self.__response_timeout_handler).start()
-
-    def on_enter_Recurring_Type_Weekly_Deciding(self):
-        AgentLogger.debug("Entering Recurring_Type_Weekly_Deciding state.")
-        self.__exe_inference(self.__handle_Recurring_Type_Weekly_Deciding)
-
-    def on_enter_Recurring_Type_Weekly_Not_Decided(self):
-        AgentLogger.debug("Entering Recurring_Type_Weekly_Not_Decided state. Waiting for more data.")
-        # self.__response_timer = threading.Timer(self.RESPONSE_TIMEOUT, self.__response_timeout_handler).start()
-
-    def on_enter_Recurring_Type_Monthly_Deciding(self):
-        AgentLogger.debug("Entering Recurring_Type_Monthly_Deciding state.")
-        self.__exe_inference(self.__handle_Recurring_Type_Monthly_Deciding)
-
-    def on_enter_Recurring_Type_Monthly_Not_Decided(self):
-        AgentLogger.debug("Entering Recurring_Type_Monthly_Not_Decided state. Waiting for more data.")
-        # self.__response_timer = threading.Timer(self.RESPONSE_TIMEOUT, self.__response_timeout_handler).start()
-
-    def on_enter_Recurring_Type_Yearly_Deciding(self):
-        AgentLogger.debug("Entering Recurring_Type_Yearly_Deciding state.")
-        self.__exe_inference(self.__handle_Recurring_Type_Yearly_Deciding)
-
-    def on_enter_Recurring_Type_Yearly_Not_Decided(self):
-        AgentLogger.debug("Entering Recurring_Type_Yearly_Not_Decided state. Waiting for more data.")
-        # self.__response_timer = threading.Timer(self.RESPONSE_TIMEOUT, self.__response_timeout_handler).start()
+    def on_enter_Recurring_Detail_Waiting(self):
+        AgentLogger.debug("Entering Recurring_Detail_Waiting state.")
 
     def on_enter_One_Shot_Type_Deciding(self):
         AgentLogger.debug("Entering One_Shot_Type_Deciding state.")
         self.__exe_inference(self.__handle_One_Shot_Type_Deciding)
 
-    def on_enter_One_Shot_Type_Not_Decided(self):
-        AgentLogger.debug("Entering One_Shot_Type_Not_Decided state. Waiting for more data.")
-        # self.__response_timer = threading.Timer(self.RESPONSE_TIMEOUT, self.__response_timeout_handler).start()
+    def on_enter_One_Shot_Type_Waiting(self):
+        AgentLogger.debug("Entering One_Shot_Type_Waiting state.")
 
     def on_enter_One_Remind_Created(self):
         AgentLogger.debug("Entering One_Remind_Created state.")
@@ -1018,37 +816,20 @@ class ReminderAgent(BaseProxy):
         self.__exe_inference(self.__handle_reminder_wait_for_user_ack)
         # self.__response_timer = threading.Timer(self.USER_ACK_TIMEOUT, self.__user_acknowledged_timeout_handler).start()
 
+    def on_enter_Remind_Re_Notifying(self):
+        AgentLogger.debug("Entering Remind_Re_Notifying state.")
+        self.__exe_inference(self.__handle_remind_re_notifying)
+
     def on_enter_Remind_Completed(self):
         AgentLogger.debug("Entering Remind_Completed state.")
         self.__exe_inference(self.__handle_reminder_completed)
 
-    def on_enter_Remind_Timeout(self):
-        AgentLogger.debug("Entering Remind_Timeout state.")
-        self.__exe_inference(self.__handle_reminder_timeout)
-
-    def on_enter_Remind_Cancelled(self):
-        AgentLogger.debug("Entering Remind_Cancelled state.")
-        self.__exe_inference(self.__handle_reminder_cancelled)
-
     def on_enter_Action_Type_Deciding(self):
         AgentLogger.debug("Entering Action_Type_Deciding state.")
         self.__exe_inference(self.__handle_Action_Type_Deciding)
-    
-    def on_enter_Action_Type_Not_Decided(self):
-        AgentLogger.debug("Entering Action_Type_Not_Decided state. Waiting for more data.")
-        # self.__response_timer = threading.Timer(self.RESPONSE_TIMEOUT, self.__response_timeout_handler).start()
 
-    def on_enter_Action_List_All_Reminders(self):
-        AgentLogger.debug("Entering Action_List_All_Reminders state.")
-        self.__exe_inference(self.__handle_Action_List_Reminders)
-
-    def on_enter_Action_Delete_Reminder(self):
-        AgentLogger.debug("Entering Action_Delete_Reminder state.")
-        self.__exe_inference(self.__handle_Action_Delete_Reminder)
-
-    def on_enter_Action_Update_Reminder(self):
-        AgentLogger.debug("Entering Action_Update_Reminder state.")
-        self.__exe_inference(self.__handle_Action_Update_Reminder)
+    def on_enter_Action_Type_Waiting(self):
+        AgentLogger.debug("Entering Action_Type_Waiting state.")
 
     def on_enter_Remind_Confirming(self):
         AgentLogger.debug("Entering Remind_Confirming state.")

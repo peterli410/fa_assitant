@@ -1,7 +1,7 @@
 import re
 import queue
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 import simpleaudio as sa
 
 def abstract_info_from_response(response: str) -> str:
@@ -112,8 +112,19 @@ def extract_json_from_response(response: str) -> str:
     Returns:
         str: The extracted JSON content.
     """
-    match = re.search(r'```json(.*?)```', response, re.DOTALL)
-    return match.group(1).strip() if match else ""
+    if not response:
+        return ""
+
+    fenced_match = re.search(r"```json\s*(.*?)```", response, re.DOTALL | re.IGNORECASE)
+    if fenced_match:
+        return fenced_match.group(1).strip()
+
+    start = response.find("{")
+    end = response.rfind("}")
+    if start != -1 and end != -1 and start < end:
+        return response[start:end + 1].strip()
+
+    return ""
 
 def parse_time_string(time_str: str):
     """
@@ -148,6 +159,47 @@ def get_current_timestamp() -> str:
     """
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
+def try_parse_relative_datetime(text: str, reference_time: datetime | None = None) -> str | None:
+    """
+    Parse simple relative time expressions such as "in 2 minutes" or "after 1 hour".
+
+    Args:
+        text (str): The source text.
+        reference_time (datetime | None): The reference time.
+
+    Returns:
+        str | None: Parsed time in "YYYY-MM-DD HH:MM" format, or None if not found.
+    """
+    if not text:
+        return None
+
+    base_time = reference_time or datetime.now()
+    normalized = text.lower()
+
+    relative_pattern = re.search(
+        r"\b(?:in|after)\s+(\d+)\s+"
+        r"(minute|minutes|min|mins|hour|hours|day|days|week|weeks)\b",
+        normalized,
+    )
+    if not relative_pattern:
+        return None
+
+    amount = int(relative_pattern.group(1))
+    unit = relative_pattern.group(2)
+
+    if unit in {"minute", "minutes", "min", "mins"}:
+        target_time = base_time + timedelta(minutes=amount)
+    elif unit in {"hour", "hours"}:
+        target_time = base_time + timedelta(hours=amount)
+    elif unit in {"day", "days"}:
+        target_time = base_time + timedelta(days=amount)
+    elif unit in {"week", "weeks"}:
+        target_time = base_time + timedelta(weeks=amount)
+    else:
+        return None
+
+    return target_time.strftime("%Y-%m-%d %H:%M")
+
 def play_wav(file_path: str):
     """
     Play a WAV audio file.
@@ -163,3 +215,86 @@ def play_wav(file_path: str):
 
 def remove_non_printable(text: str) -> str:
     return ''.join(ch for ch in text if ch.isprintable())
+
+def normalize_spoken_chinese_numbers(text: str, min_digits: int = 5) -> str:
+    """
+    Convert long spoken Chinese digit sequences into Arabic numerals.
+
+    Examples:
+        幺三八二零九四七零七 -> 1382094707
+        一 三 八 二 零 九 四 七 零 七 -> 1382094707
+    """
+    if not text:
+        return text
+
+    digit_map = {
+        "零": "0",
+        "〇": "0",
+        "○": "0",
+        "Ｏ": "0",
+        "o": "0",
+        "O": "0",
+        "一": "1",
+        "二": "2",
+        "两": "2",
+        "三": "3",
+        "四": "4",
+        "五": "5",
+        "六": "6",
+        "七": "7",
+        "八": "8",
+        "九": "9",
+        "幺": "1",
+    }
+    digit_chars = "".join(digit_map.keys())
+    pattern = re.compile(rf"([{digit_chars}][{digit_chars}\s\-()（）]{{{max(min_digits - 1, 0)},}}[{digit_chars}])")
+
+    def _replace(match: re.Match) -> str:
+        raw = match.group(0)
+        converted_digits = []
+        for char in raw:
+            if char in digit_map:
+                converted_digits.append(digit_map[char])
+        if len(converted_digits) < min_digits:
+            return raw
+        return "".join(converted_digits)
+
+    return pattern.sub(_replace, text)
+
+def normalize_phone_numbers_for_tts(text: str) -> str:
+    """
+    Rewrite phone-like number sequences so TTS reads them digit by digit.
+
+    Examples:
+        13800138000 -> 1 3 8 0 0 1 3 8 0 0 0
+        +86 138-0013-8000 -> + 8 6 1 3 8 0 0 1 3 8 0 0 0
+    """
+    if not text:
+        return text
+
+    phone_pattern = re.compile(r'(?<!\d)(?:\+?\d[\d\-\s().]{5,}\d)(?!\d)')
+
+    def _replace(match: re.Match) -> str:
+        raw = match.group(0)
+        digits = re.sub(r'\D', '', raw)
+        if len(digits) < 7 or len(digits) > 15:
+            return raw
+
+        # Avoid rewriting common date-like expressions.
+        if re.fullmatch(r'\d{4}-\d{1,2}-\d{1,2}', raw.strip()):
+            return raw
+
+        parts = []
+        if raw.strip().startswith('+'):
+            parts.append('+')
+        parts.extend(list(digits))
+        return ' '.join(parts)
+
+    return phone_pattern.sub(_replace, text)
+
+def prepare_text_for_tts(text: str) -> str:
+    """
+    Apply lightweight text normalization before sending text to TTS.
+    """
+    printable_text = remove_non_printable(text)
+    return normalize_phone_numbers_for_tts(printable_text)

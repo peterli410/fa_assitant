@@ -32,11 +32,20 @@ class BaseProxy(ABC):
         json_str = json.dumps(msg, ensure_ascii=False)
         self.__communicate_handler.send(json_str)
 
-    def send_message(self, message: str|list, is_reminder_completed: bool = False):
+    def send_message(
+        self,
+        message: str | list,
+        is_reminder_completed: bool = False,
+        play_attention_chime: bool = False,
+        conversation_state: str | None = None,
+    ):
         if isinstance(message, str):
             msg = {}
             msg['message'] = message
             msg['is_reminder_completed'] = is_reminder_completed
+            msg['play_attention_chime'] = play_attention_chime
+            if conversation_state is not None:
+                msg['conversation_state'] = conversation_state
             self.__communicate_handler.send(json.dumps(msg, ensure_ascii=False))
         elif isinstance(message, list):
             msg_list = []
@@ -45,6 +54,9 @@ class BaseProxy(ABC):
             msg = {}
             msg['message_list'] = msg_list
             msg['is_reminder_completed'] = is_reminder_completed
+            msg['play_attention_chime'] = play_attention_chime
+            if conversation_state is not None:
+                msg['conversation_state'] = conversation_state
             self.__communicate_handler.send(json.dumps(msg, ensure_ascii=False))
 
     @abstractmethod

@@ -40,6 +40,8 @@ azure:
 zhipu:
   model_type: "GLM-4-Flash"
   api_key: "<your key>"
-  model_temperature: 0.4
+  model_temperature: 0.1
 raw_voice:
   file_path: "raw_audio"
+reminder_audio:
+  attention_chime: "station_chime.wav"
