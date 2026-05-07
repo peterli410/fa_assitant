@@ -1,4 +1,3 @@
-import whisper
 from multiprocessing import Queue
 from config_manager import CM
 import threading

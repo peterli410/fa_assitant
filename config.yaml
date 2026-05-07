@@ -13,11 +13,29 @@ audio_record:
   no_voice_reminder_ms: 6000
   no_voice_reminder_times: 2
 wake_up:
-  api_type: "picovioce"
+  api_type: "openwakeword"
+  debounce_seconds: 0.8
   model: "black-eye_en_linux_v3_0_0.ppn"
   api_key: "hTTdzXQdJEv9OlAMtRjObhlGQKF8GWIdkxsX+ffdtd0KP8azg/TGjw=="
   config_path: "Black-eye_en_linux_v3_0_0/Black-eye_en_linux_v3_0_0.ppn"
   sensitive: 0.3
+  picovoice:
+    api_key: "hTTdzXQdJEv9OlAMtRjObhlGQKF8GWIdkxsX+ffdtd0KP8azg/TGjw=="
+    config_path: "Black-eye_en_linux_v3_0_0/Black-eye_en_linux_v3_0_0.ppn"
+    sensitive: 0.3
+  openwakeword:
+    model_paths:
+      - "hey jarvis"
+    threshold: 0.5
+    thresholds: {}
+    inference_framework: "onnx"
+    sample_rate: 16000
+    frame_duration_ms: 80
+    vad_threshold: 0
+    enable_speex_noise_suppression: false
+    debounce_seconds: 2.0
+    download_models: true
+    download_model_names: null
 speak_to_text:
   type: "funASR"
   whisper:
@@ -39,7 +57,7 @@ azure:
   model_temperature: 0.4
 zhipu:
   model_type: "GLM-4-Flash"
-  api_key: "<your key>"
+  api_key: <your key>
   model_temperature: 0.1
 raw_voice:
   file_path: "raw_audio"

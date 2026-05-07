@@ -209,7 +209,8 @@ def play_wav(file_path: str):
     """
     try:
         wave_obj = sa.WaveObject.from_wave_file(file_path)
-        wave_obj.play()
+        play_obj = wave_obj.play()
+        play_obj.wait_done()
     except Exception as e:
         print(f"Error playing WAV file: {e}")
 

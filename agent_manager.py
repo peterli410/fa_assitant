@@ -13,7 +13,7 @@ from config_manager import CM
 from camel.agents import ChatAgent
 from camel.messages import BaseMessage
 from camel.types import OpenAIBackendRole
-from wakeup import PicoWakeUp
+from wakeup import create_wakeup
 from transitions import Machine, State
 import utils
 import json
@@ -22,6 +22,7 @@ import os
 from websockets.exceptions import ConnectionClosedError
 from control_msg_const import ControlMsgConst
 import speech_to_text_factory
+import time
 
 class AgentManager:
     SYS_DESC_TEMPLATE = """
@@ -93,7 +94,7 @@ class AgentManager:
         self.__audio_record.start()
         self.__speech_to_text = speech_to_text_factory.create_speech_to_text(self.__audio_record_queue, self.__speach2text_queue)
         self.__speech_to_text.start()
-        self.__wakeup_obj = PicoWakeUp(self.__pa, self.__wakeup_check).start()
+        self.__wakeup_obj = create_wakeup(self.__pa, self.__wakeup_check).start()
         self.__machine = Machine(model=self, states=self.__states, transitions=self.__transitions, initial='Idle')
         self.__timer = None
         self.__is_last_session_end = False
@@ -457,12 +458,6 @@ class AgentManager:
         A new user message arrived:
         "{message}"
 
-        Recent dialogue context:
-        {recent_dialogue}
-
-        Current open-thread hint:
-        {open_thread_hint}
-
         Task:
         Decide one action using your system instructions:
         - `reset` for global reset/idle/silence commands.
@@ -576,6 +571,7 @@ class AgentManager:
         # self.__audio_play.wait_play_completed()
         prompt_voice_path = os.path.join(CM.get("raw_voice.file_path"), 'voice_prompt.wav')
         utils.play_wav(prompt_voice_path)
+        AgentLogger.debug("audio prompt playback completed")
         self.wake_up()
 
     def __reset_timer(self, timeout:int=60):
