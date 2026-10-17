@@ -18,12 +18,13 @@ from logger_output import logger
 
 
 class BaseWakeUp(ABC):
-    def __init__(self, pa: pyaudio.PyAudio, cb, debounce_seconds: float = 0.8):
+    def __init__(self, pa: pyaudio.PyAudio, cb, debounce_seconds: float = 0.8, input_stream=None):
         self._pa = pa
         self._cb = cb
         self._debounce_seconds = debounce_seconds
         self._last_detection_at = 0
-        self._stream = None
+        self._stream = input_stream
+        self._owns_stream = input_stream is None
         self._thread = None
         self._is_running = False
         self.sample_rate = 16000
@@ -36,6 +37,7 @@ class BaseWakeUp(ABC):
                 channels=1,
                 format=pyaudio.paInt16,
                 input=True,
+                input_device_index=0,
                 frames_per_buffer=self.frame_length
             )
         self._is_running = True
@@ -45,7 +47,7 @@ class BaseWakeUp(ABC):
 
     def stop(self):
         self._is_running = False
-        if self._stream is not None:
+        if self._stream is not None and self._owns_stream:
             self._stream.stop_stream()
             self._stream.close()
             self._stream = None
@@ -86,7 +88,7 @@ class BaseWakeUp(ABC):
 
 
 class PicoWakeUp(BaseWakeUp):
-    def __init__(self, pa: pyaudio.PyAudio, cb):
+    def __init__(self, pa: pyaudio.PyAudio, cb, input_stream=None):
         if pv is None:
             raise RuntimeError(
                 "picovoice backend selected, but pvporcupine is missing. "
@@ -98,20 +100,17 @@ class PicoWakeUp(BaseWakeUp):
             debounce_seconds=CM.get(
                 "wake_up.picovoice.debounce_seconds",
                 CM.get("wake_up.debounce_seconds", 0.8)
-            )
+            ),
+            input_stream=input_stream,
         )
         config_path = CM.get(
             "wake_up.picovoice.config_path",
-            CM.get(
-                "wake_up.config_path",
-                CM.get("wake_up.model", "Black-eye_en_linux_v3_0_0/Black-eye_en_linux_v3_0_0.ppn")
-            )
-        )
+            "")
         wake_path = self._resolve_path(config_path)
         self.__porcupine = pv.create(
-            access_key=CM.get("wake_up.picovoice.api_key", CM.get("wake_up.api_key", "<API_KEY>")),
+            access_key=CM.get("wake_up.picovoice.api_key", ""),
             keyword_paths=[wake_path],
-            sensitivities=[CM.get("wake_up.picovoice.sensitive", CM.get("wake_up.sensitive", 0.5))]
+            sensitivities=[CM.get("wake_up.picovoice.sensitive", "")]
         )
         self.sample_rate = self.__porcupine.sample_rate
         self.frame_length = self.__porcupine.frame_length
@@ -128,14 +127,15 @@ class PicoWakeUp(BaseWakeUp):
 
 
 class OpenWakeWord(BaseWakeUp):
-    def __init__(self, pa: pyaudio.PyAudio, cb):
+    def __init__(self, pa: pyaudio.PyAudio, cb, input_stream=None):
         super().__init__(
             pa,
             cb,
             debounce_seconds=CM.get(
                 "wake_up.openwakeword.debounce_seconds",
                 CM.get("wake_up.debounce_seconds", 1.0)
-            )
+            ),
+            input_stream=input_stream,
         )
         try:
             import numpy as np
@@ -229,10 +229,10 @@ class OpenWakeWord(BaseWakeUp):
         )
 
 
-def create_wakeup(pa: pyaudio.PyAudio, cb) -> BaseWakeUp:
+def create_wakeup(pa: pyaudio.PyAudio, cb, input_stream=None) -> BaseWakeUp:
     api_type = str(CM.get("wake_up.api_type", "picovoice")).strip().lower()
     if api_type in {"picovoice", "picovioce", "pico", "porcupine"}:
-        return PicoWakeUp(pa, cb)
+        return PicoWakeUp(pa, cb, input_stream=input_stream)
     if api_type in {"openwakeword", "open_wake_word", "oww"}:
-        return OpenWakeWord(pa, cb)
+        return OpenWakeWord(pa, cb, input_stream=input_stream)
     raise ValueError(f"Unsupported wake_up.api_type: {api_type}")

@@ -1,17 +1,28 @@
 SYS_DESC = """
 You are a reminder agent. A reminder must include at least two elements: when(clear date time is required) and what to do.
 These reminders can be either one-shot, recording events that occur once, or recurring, capturing events that happen periodically.
-Please generate response with the same as the language of user's input.
+Any response_to_user must use the same language as the user's latest request.
 Be noted:
    1. the response should be concise and to the point.
    2. If datetime is included in the response, please interpret it to readable format for example: "2023-03-15 10:00:00Z" should be converted to "March 15, 2023 ten o'clock" in English and "2023年3月15日上午10点" in Chinese.
    3. When asked to produce JSON, return valid JSON only and do not wrap it with explanation.
 """
 
+USER_LANGUAGE_RULE = (
+    "Any response_to_user must use the same language as the user's latest request. "
+    "Do not switch languages unless the user explicitly asks to switch."
+)
+
 ACTION_TYPE_TEMPLATES = {
     "with_message": """
     Here is an input "{message}", combined with previous inputs, determine whether the action type involves listing all reminders, creating a new reminder,
     updating an existing reminder, deleting a reminder or if the intent is not clear and requires further inquiry.
+    Mapping examples:
+    - "我有哪些提醒" -> action_type 1
+    - "列出我的提醒" -> action_type 1
+    - "提醒我明天早上8点开会" -> action_type 2
+    - "删除明天开会提醒" -> action_type 4
+    - "把明天开会提醒改到9点" -> action_type 5
     Output the result as below format:
     ```json
     {{
@@ -24,6 +35,12 @@ ACTION_TYPE_TEMPLATES = {
     "without_message": """
     Combined with previous inputs, determine whether the action type involves listing all reminders, creating a new reminder,
     updating an existing reminder, deleting a reminder or if the intent is not clear and requires further inquiry.
+    Mapping examples:
+    - "我有哪些提醒" -> action_type 1
+    - "列出我的提醒" -> action_type 1
+    - "提醒我明天早上8点开会" -> action_type 2
+    - "删除明天开会提醒" -> action_type 4
+    - "把明天开会提醒改到9点" -> action_type 5
     Output the result as below format:
     ```json
     {{
@@ -137,7 +154,7 @@ ONE_SHOT_TEMPLATES = {
 
 LIST_REMINDERS_TEMPLATE = """
 Today is {datetime} and reminders include expired ones {active_reminders} and on-going ones {ongoing_reminders}.
-If the expired ones is not empty, please list them in below format, then ask user for confirmation.
+If the expired ones is not empty, please list them in below format, then ask user for confirmation in "response_to_user".
 ```json
 {{
     "response_to_user": <user-friendly presentation of expired reminders>,
@@ -168,7 +185,7 @@ please combined with user's previous inputs, determine which reminder(s) should 
     "items": [
             <id of the reminder to be deleted>, <id of the reminder to be deleted>
     ],
-    "response_to_user": <your response here>
+    "response_to_user": <Briefly notify the user about which reminder(s) will be deleted>
 }}
 ```
 If you can't determine the reminder to delete, please ask for more information in below format:
@@ -196,9 +213,14 @@ Please output in the format:
 ```json {{"status": <"duplicated" or "valid">, "response_to_user": <response to user in the style of talking>}} ```
 """
 
+NEW_REMINDER_CONFIRM_TEMPLATE = """
+Based on the reminder content "{reminder_content}", generate a meesage to notify the user that the reminder has been created successfully.
+Please output in the format: ```json {{"response_to_user": <response to user in the style of talking>}} ```
+"""
+
 REMINDER_CONFIRM_TEMPLATES = {
     "with_message": """
-    Based on user's response {user_response}, determine if the reminder is valid invalid or need user further clarification.
+    Based on user's response {user_response}, determine if the reminder is valid, invalid or need user further clarification.
     Please output in the format: ```json {{"status": <"valid","invalid" or "need_clarification">, "response_to_user": <response to user>}} ```
     """,
     "without_message": """
@@ -208,7 +230,8 @@ REMINDER_CONFIRM_TEMPLATES = {
 }
 
 ACTIVE_REMINDER_ABSTRACT_TEMPLATE = """
-Based on the active reminders "{active_reminders}", Please output only reminder content in a friendly tone without including date time.
+Based on the active reminders "{active_reminders}", Please output reminder content in a friendly tone without including date time.
+Use the same language as the content in active reminders.
 Please output in the format: ```json {{"reminder_message":[<your reminder message>]}} ```
 """
 
@@ -219,5 +242,5 @@ please output in the format: ```json {{"response_to_user":<your summary>}} ```
 
 USER_ACK_CHECKING_TEMPLATE = """
 Based on user input "{message}" and context, determine if the user acknowledges the reminder or not. Output in the format:
-```json {{"user_acknowledged": <1: true, 2: false>}} ```
+```json {{"user_acknowledged": <1: True, 2: False>}} ```
 """

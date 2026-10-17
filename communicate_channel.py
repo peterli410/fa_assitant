@@ -34,7 +34,7 @@ class CommunicateClient:
             time.sleep(3)
             self.__websocket = connect(uri)
         except Exception as e:
-            print(f"Failed to connect: {e}")
+            #print(f"Failed to connect: {e}")
             #wait 3 seconds and try again
             time.sleep(3)
             self.__websocket = connect(uri)
@@ -48,7 +48,12 @@ class CommunicateClient:
                 for message in self.__websocket:
                     self.__recv_cb(message)
             except Exception as e:
-                print(f"Connection closed: {e}")
+                #print(f"Connection closed: {e}")
+                pass
 
     def send(self, message):
-        self.__websocket.send(message)
+        try:
+            self.__websocket.send(message)
+        except Exception as e:
+            #print(f"Failed to send message: {e}")
+            pass

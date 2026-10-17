@@ -1,9 +1,20 @@
+import time
+import os
+os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+
+# os.environ["ALSA_OUTPUT_PCM"]="respeaker_play"
+# os.environ["ALSA_INPUT_PCM"]="respeaker_cap"
+os.environ["PA_HOSTAPI_ORDER"]="alsa,jack,oss"
+os.environ["PA_ALSA_PLUGHW"]="1"
+
+from wakeup_by_button import create_wakeup_by_button
 from communicate_channel import CommunicateServer
 from base_proxy import BaseProxy
 import threading
 from multiprocessing import Queue
 from text_to_speak import TextToSpeech
 from audio_play import AudioPlay
+import pyaudio
 from pyaudio import PyAudio
 from speak_to_text import SpeechToText
 from audio_record import AudioRecord
@@ -14,6 +25,7 @@ from camel.agents import ChatAgent
 from camel.messages import BaseMessage
 from camel.types import OpenAIBackendRole
 from wakeup import create_wakeup
+# from shared_audio_stream import SharedAudioDistributor
 from transitions import Machine, State
 import utils
 import json
@@ -57,6 +69,7 @@ class AgentManager:
                 {'trigger': 'wake_up', 'source': 'Idle', 'dest': 'Listening'},
                 {'trigger': 'wake_up', 'source': 'Listening', 'dest': 'Listening'},
                 {'trigger': 'start_listening', 'source': 'Idle', 'dest': 'Listening'},
+                {'trigger': 'start_listening', 'source': 'Listening', 'dest': 'Listening'},
                 {'trigger': 'start_speaking', 'source': 'Idle', 'dest': 'Speaking'},
                 {'trigger': 'start_speaking', 'source': 'Listening', 'dest': 'Speaking'},
                 {'trigger': 'wake_up', 'source': 'Speaking', 'dest': 'Listening'},
@@ -69,6 +82,7 @@ class AgentManager:
                 {'trigger': 'timeout', 'source': 'Processing', 'dest': 'Idle'},
                 {'trigger': 'wake_up', 'source': 'Processing', 'dest': 'Listening'},
                 {'trigger': 'reset', 'source': 'Speaking', 'dest': 'Idle'},
+                {'trigger': 'reset', 'source': 'Idle', 'dest': 'Idle'},
                 {'trigger':'reset', 'source':'Listening', 'dest':'Idle'}
     ]
     def __init__(self):
@@ -86,15 +100,38 @@ class AgentManager:
         self.__audio_record_queue = Queue()
         self.__speach2text_queue = Queue()
         self.__pa = PyAudio()
-        self.__audio_play = AudioPlay(self.__audio_play_queue, self.__pa)
+        shared_sample_rate = CM.get("audio_record.sample_rate")
+        shared_chunk_size = int(shared_sample_rate * CM.get("audio_record.chunk_duration_ms") / 1000)
+        # self.__shared_audio = SharedAudioDistributor(
+        #     self.__pa,
+        #     rate=shared_sample_rate,
+        #     channels=CM.get("audio_record.channels"),
+        #     frames_per_buffer=shared_chunk_size,
+        #     sample_format=pyaudio.paInt16,
+        # ).start()
+        # audio_record_reader = self.__shared_audio.create_reader(
+        #     max_buffer_seconds=CM.get("audio_record.shared_buffer_seconds", 8.0)
+        # )
+        # wakeup_reader = self.__shared_audio.create_reader(
+        #     max_buffer_seconds=CM.get("wake_up.shared_buffer_seconds", 30.0)
+        # )
+        self.__audio_play = AudioPlay(self.__audio_play_queue, self.__pa, self.__play_empty_callback)
         # self.__audio_play.start()
-        self.__text2speak = TextToSpeech(self.__audio_play_queue, self.__text2speach_queue, self.__audio_play, self.__play_empty_callback)
+        self.__text2speak = TextToSpeech(self.__audio_play_queue, self.__text2speach_queue, self.__audio_play)
         self.__text2speak.start()
         self.__audio_record = AudioRecord(self.__audio_record_queue, self.__pa, self.__silent_callback, self.__no_voice_detect_callback)
         self.__audio_record.start()
-        self.__speech_to_text = speech_to_text_factory.create_speech_to_text(self.__audio_record_queue, self.__speach2text_queue)
+        self.__speech_to_text = speech_to_text_factory.create_speech_to_text(
+            self.__audio_record_queue,
+            self.__speach2text_queue,
+            self.__speech_to_text_empty_callback,
+        )
         self.__speech_to_text.start()
-        self.__wakeup_obj = create_wakeup(self.__pa, self.__wakeup_check).start()
+        if CM.get("wake_up.wakeup_by_button", False):
+            self.__wakeup_obj = create_wakeup_by_button(self.__wakeup_check)
+        else:
+            self.__wakeup_obj = create_wakeup(self.__pa, self.__wakeup_check)
+        self.__wakeup_obj.start()
         self.__machine = Machine(model=self, states=self.__states, transitions=self.__transitions, initial='Idle')
         self.__timer = None
         self.__is_last_session_end = False
@@ -160,6 +197,22 @@ class AgentManager:
             new_records = [record.memory_record for record in new_records]
             agent_memory.clear()
             agent_memory.write_records(new_records)
+
+    def __clear_non_system_agent_memory(self):
+        agent_memory = self.__chat_agent.memory
+        m_records = agent_memory.retrieve()
+        if not m_records:
+            return
+
+        system_records = [
+            record.memory_record
+            for record in m_records
+            if record.memory_record.role_at_backend == OpenAIBackendRole.SYSTEM
+        ]
+
+        agent_memory.clear()
+        if system_records:
+            agent_memory.write_records(system_records)
 
     def __refresh_agent_registry(self):
         self.__chat_agent.update_system_message(self.__build_agent_registry_desc(), reset_memory=True)
@@ -249,6 +302,7 @@ class AgentManager:
             self.__active_agent_id = agent_id
             self.__active_agent_open = True
         elif conversation_state == "closed":
+            self.__clear_non_system_agent_memory()
             if self.__active_agent_id == agent_id:
                 self.__active_agent_id = None
                 self.__active_agent_open = False
@@ -346,10 +400,13 @@ class AgentManager:
         self.__last_agent_response = ""
         self.__recent_dialogue = []
         self.__is_last_session_end = True
-        self.__text2speak.interrupt()
+        # self.__text2speak.interrupt()
         self.__clear_text_to_speech_queue()
         self.__chat_agent.clear_memory()
         self.__refresh_agent_registry()
+        system_reset_path = os.path.join(CM.get("raw_voice.file_path"), 'system_reset.wav')
+        utils.play_wav(system_reset_path)
+
         if self.state != "Idle":
             try:
                 self.reset()
@@ -403,13 +460,14 @@ class AgentManager:
                             CM.get("raw_voice.file_path"),
                             CM.get("reminder_audio.attention_chime", "voice_prompt.wav"),
                         )
-                        utils.play_wav(chime_path)
+                        utils.play_wav(chime_path, 1)
+                    conversation_state = json_content.get('conversation_state')
                     if 'message_list' not in json_content:
                         self.__update_agent_memory(agent['name'], json_content['message'])
                         self.__append_recent_dialogue("assistant", agent['name'], json_content['message'])
                         self.__last_routed_agent_id = agent['id']
                         self.__last_agent_response = json_content['message']
-                        self.__update_active_thread(agent['id'], json_content.get('conversation_state'))
+                        self.__update_active_thread(agent['id'], conversation_state)
                         text = utils.prepare_text_for_tts(json_content['message'])
                         print(f"Prepared text for TTS: {text}")
                         self.__text2speach_queue.put(text)
@@ -424,8 +482,8 @@ class AgentManager:
                             self.__text2speach_queue.put(text)
                         self.__last_routed_agent_id = agent['id']
                         self.__last_agent_response = "\n".join(combined_messages)
-                        self.__update_active_thread(agent['id'], json_content.get('conversation_state'))
-                    if json_content['is_reminder_completed'] == True or json_content['conversation_state'] == 'closed':
+                        self.__update_active_thread(agent['id'], conversation_state)
+                    if json_content['is_reminder_completed'] == True or conversation_state == 'closed':
                         self.__is_last_session_end = True
                     elif json_content['is_reminder_completed'] == False:
                         self.__is_last_session_end = False
@@ -509,6 +567,7 @@ class AgentManager:
                     self.__handle_global_reset_command(msg)
                     continue
                 if action in {"help", "unclear"}:
+                    self.__clear_latest_agent_memory()
                     self.__send_help_description(
                         msg,
                         unclear=action == "unclear",
@@ -564,15 +623,17 @@ class AgentManager:
 
     def __wakeup_check(self):
         #play a wakeup sound
-        self.__audio_play.deactivate()
+        # self.__audio_play.deactivate()
         self.__audio_record.deactivate()
         self.__text2speak.deactivate()
         # self.__audio_record.wait_record_completed()
         # self.__audio_play.wait_play_completed()
         prompt_voice_path = os.path.join(CM.get("raw_voice.file_path"), 'voice_prompt.wav')
+        self.__is_last_session_end = False
         utils.play_wav(prompt_voice_path)
+        time.sleep(1.5)  # Wait for the prompt to finish playing
         AgentLogger.debug("audio prompt playback completed")
-        self.wake_up()
+        # self.wake_up()
 
     def __reset_timer(self, timeout:int=60):
         if self.__timer is not None:
@@ -589,6 +650,13 @@ class AgentManager:
     def __silent_callback(self):
         AgentLogger.debug("Silence detected in AgentManager.")
         # self.__reset_timer()
+
+    def __speech_to_text_empty_callback(self):
+        AgentLogger.debug("Speech-to-text result is empty.")
+        voice_prompt_path = os.path.join(CM.get("raw_voice.file_path"), 'unclear_user_words.wav')
+        utils.play_wav(voice_prompt_path)
+        self.__is_last_session_end = True
+        self.reset()
 
     def __no_voice_detect_callback(self, count):
         AgentLogger.debug(f"No voice detected for {count} times.")
@@ -633,11 +701,11 @@ class AgentManager:
     def on_enter_processing(self):
         AgentLogger.debug("Entering Processing state")
         self.__reset_timer(120)
-        self.__audio_play.deactivate()
+        # self.__audio_play.deactivate()
         self.__audio_record.deactivate()
         self.__text2speak.deactivate()
         voice_path = os.path.join(CM.get("raw_voice.file_path"), 'under_handling.wav')
-        utils.play_wav(voice_path)
+        utils.play_wav(voice_path,1)
 
     def start(self):
         self.__process_msg_from_user()

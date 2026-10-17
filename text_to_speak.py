@@ -11,9 +11,9 @@ from logger_output import AgentLogger
 import re
 
 class TextToSpeech:
-    MAX_CHARS_PER_CHUNK = 180
+    MAX_CHARS_PER_CHUNK = 100
 
-    def __init__(self, audio_queue:Queue, text_queue:Queue, audio_play_handle:AudioPlay, empty_cb):
+    def __init__(self, audio_queue:Queue, text_queue:Queue, audio_play_handle:AudioPlay, empty_cb=None):
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.__model = KModel(repo_id=CM.get("text_to_speak.repo_id")).to(device).eval()
         self.__en_pipeline = KPipeline(lang_code='a', repo_id=CM.get("text_to_speak.repo_id"), model=False)
@@ -28,6 +28,7 @@ class TextToSpeech:
         self.__is_completed.set()
         self.__empty_cb = empty_cb
         self.__cancel_event = threading.Event()
+        self.__cancel_event.clear()
 
     def __en_callable(self, text):
         return next(self.__en_pipeline(text)).phonemes
@@ -104,6 +105,9 @@ class TextToSpeech:
     def __speak_text(self, text: str):
         chunks = self.__split_text_for_tts(text)
         AgentLogger.debug(f"TTS split text into {len(chunks)} chunks.")
+        if (len(chunks) == 0):
+            return
+        self.__audio_play_handle.enable_empty_callback(False)
         for chunk in chunks:
             if self.__cancel_event.is_set():
                 AgentLogger.debug("TTS playback interrupted before next chunk.")
@@ -118,6 +122,7 @@ class TextToSpeech:
             AgentLogger.debug(f"TTS chunk completed: {chunk[:50]}")
             if self.__cancel_event.is_set():
                 break
+        self.__audio_play_handle.enable_empty_callback(True)
 
     def __process(self):
         while True:
@@ -136,7 +141,8 @@ class TextToSpeech:
                 # self.__audio_queue.put(pickle.dumps(raw_audio))
             self.__is_completed.set()
             self.__cancel_event.clear()
-            self.__empty_cb()
+            if self.__empty_cb is not None:
+                self.__empty_cb()
             # self.__audio_play_handle.activate()
 
     def start(self):

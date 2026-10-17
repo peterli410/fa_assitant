@@ -8,14 +8,20 @@ import collections
 import pickle
 
 class AudioRecord:
-    def __init__(self, audio_queue: Queue, pa: pyaudio.PyAudio, silent_cb, no_voice_detect_cb):
+    def __init__(self, audio_queue: Queue, pa: pyaudio.PyAudio, silent_cb, no_voice_detect_cb, input_stream=None):
         self.__audio_queue = audio_queue
         self.__vad = webrtcvad.Vad()
         self.__chunk_size = int(CM.get("audio_record.sample_rate") * CM.get("audio_record.chunk_duration_ms") / 1000)
         self.__vad.set_mode(CM.get("audio_record.vad_mode", 3))
-        self.__stream = pa.open(format=pyaudio.paInt16, channels=CM.get("audio_record.channels"),
-                                rate=CM.get("audio_record.sample_rate"),
-                                input=True, frames_per_buffer=self.__chunk_size)
+        self.__stream = input_stream
+        self.__owns_stream = input_stream is None
+        if self.__stream is None:
+            # self.__stream = pa.open(format=pyaudio.paInt16, channels=CM.get("audio_record.channels"), input_device_index=0,
+            #                         rate=CM.get("audio_record.sample_rate"),
+            #                         input=True, frames_per_buffer=self.__chunk_size)
+            self.__stream = pa.open(format=pyaudio.paInt16, channels=CM.get("audio_record.channels"),
+                                    rate=CM.get("audio_record.sample_rate"),
+                                    input=True, frames_per_buffer=self.__chunk_size)
         self.__active_event = Event()
         self.__active_event.clear()
         self.__pending = True
@@ -62,11 +68,16 @@ class AudioRecord:
                 self.__active_event.wait()
                 frames.clear()
                 frame_buffer.clear()
+                # if self.__owns_stream:
+                #     self.__stream.stop_stream()
+                #     self.__stream.start_stream()
+                # elif hasattr(self.__stream, "clear"):
+                #     self.__stream.clear()
                 self.__stream.stop_stream()
                 self.__stream.start_stream()
                 AgentLogger.info("Audio stream exit pending")
             self.__wait_completed.clear()
-            chunk = self.__stream.read(self.__chunk_size)
+            chunk = self.__stream.read(self.__chunk_size, exception_on_overflow=False)
             is_speech = self.__vad.is_speech(chunk, sample_rate)
             if is_detected == False and is_speech == False:
                 self.__wait_completed.set()
@@ -94,4 +105,6 @@ class AudioRecord:
                     is_detected = False
                     frame_buffer.clear()
                     frames.clear()
+                    self.__pending = True
+                    self.__active_event.clear()
                 self.__wait_completed.set()
