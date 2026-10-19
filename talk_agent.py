@@ -171,7 +171,7 @@ class TalkAgent(BaseProxy):
                 AgentLogger.error(f"Error during talk inference execution: {e}")
                 self.send_message(
                     self.__rewrite_in_user_language("Sorry, I hit a problem while answering that."),
-                    conversation_state="open",
+                    conversation_state="closed",
                 )
 
     def __exe_inference(self, handler):
@@ -636,7 +636,7 @@ class TalkAgent(BaseProxy):
                     "travel_context": str(result_obj.get("travel_context", "")).strip(),
                 },
             }
-            self.send_message(e.message, conversation_state="open")
+            self.send_message(e.message, conversation_state="closed")
             return
 
         if not location:
@@ -647,7 +647,7 @@ class TalkAgent(BaseProxy):
             }
             self.send_message(
                 self.__resolve_user_message(result_obj, "Which city or place should I check the weather for?"),
-                conversation_state="open",
+                conversation_state="closed",
             )
             return
         try:
@@ -655,7 +655,7 @@ class TalkAgent(BaseProxy):
             self.__pending_weather_request = None
             self.send_message(
                 self.__rewrite_in_user_language(self.__format_weather_response(weather, weather_request)),
-                conversation_state="open",
+                conversation_state="closed",
             )
         except _LocationClarificationNeeded as e:
             self.__pending_weather_request = {
@@ -663,13 +663,13 @@ class TalkAgent(BaseProxy):
                 "location": location,
                 "weather_request": weather_request,
             }
-            self.send_message(e.message, conversation_state="open")
+            self.send_message(e.message, conversation_state="closed")
         except Exception as e:
             AgentLogger.error(f"Weather lookup failed: {e}")
             self.__pending_weather_request = None
             self.send_message(
                 self.__rewrite_in_user_language("I couldn't fetch the live weather right now. Please try again later."),
-                conversation_state="open",
+                conversation_state="closed",
             )
 
     def __handle_web_search(self, message: str, result_obj: dict):
@@ -683,14 +683,14 @@ class TalkAgent(BaseProxy):
             AgentLogger.error(f"Web search failed: {e}")
             self.send_message(
                 self.__rewrite_in_user_language("I couldn't reach internet search right now, so I don't want to guess about current information."),
-                conversation_state="open",
+                conversation_state="closed",
             )
             return
 
         if not search_results:
             self.send_message(
                 self.__rewrite_in_user_language("I couldn't find useful live search results for that."),
-                conversation_state="open",
+                conversation_state="closed",
             )
             return
 
@@ -705,7 +705,7 @@ class TalkAgent(BaseProxy):
         )
         self.send_message(
             self.__resolve_user_message(response_obj, "I found some results, but couldn't summarize them clearly."),
-            conversation_state="open",
+            conversation_state="closed",
         )
 
     def __handle_chat(self, message: str):
@@ -716,7 +716,7 @@ class TalkAgent(BaseProxy):
         )
         self.send_message(
             self.__resolve_user_message(response_obj, "I'm not sure how to answer that yet."),
-            conversation_state="open",
+            conversation_state="closed",
         )
 
     def __handle_memory_request(self, message: str):

@@ -1,3 +1,5 @@
+system:
+  default_language: "zh"
 audio_play:
   channels: 1
   sample_rate: 24000
@@ -9,15 +11,30 @@ audio_record:
   chunk_duration_ms: 30
   silence_duration_ms: 1000
   silence_sensitive: 2
-  min_voice_duration_ms: 2000
+  min_voice_duration_ms: 1000
   no_voice_reminder_ms: 6000
   no_voice_reminder_times: 2
 wake_up:
-  api_type: "picovioce"
-  model: "black-eye_en_linux_v3_0_0.ppn"
-  api_key: "hTTdzXQdJEv9OlAMtRjObhlGQKF8GWIdkxsX+ffdtd0KP8azg/TGjw=="
-  config_path: "Black-eye_en_linux_v3_0_0/Black-eye_en_linux_v3_0_0.ppn"
-  sensitive: 0.3
+  wakeup_by_button: true
+  api_type: "openwakeword"
+  debounce_seconds: 0.8
+  picovoice:
+    api_key: <Your API KEY>
+    config_path: <Relative path to the project root, such as "Black-Eye_en_raspberry-pi_v4_0_0/Black-Eye_en_raspberry-pi_v4_0_0.ppn">
+    sensitive: 0.5
+  openwakeword:
+    model_paths:
+      - "alexa"
+    threshold: 0.9
+    thresholds: {}
+    inference_framework: "onnx"
+    sample_rate: 16000
+    frame_duration_ms: 80
+    vad_threshold: 0
+    enable_speex_noise_suppression: false
+    debounce_seconds: 2.0
+    download_models: true
+    download_model_names: null
 speak_to_text:
   type: "funASR"
   whisper:
@@ -31,16 +48,20 @@ ollama:
   model_type: "gemma3:270m"
   model_temperature: 0.4
 azure:
-  model_type: "gpt-5"
-  api_version: "2025-03-01-preview"
-  api_key: <your key>
-  azure_deployment_name: "gpt-5.1"
-  url: <your url>
+  model_type: <model name>
+  api_version: <API version>
+  api_key: <API Key>
+  azure_deployment_name: <deployment name>
+  url: <base URL>
   model_temperature: 0.4
 zhipu:
   model_type: "GLM-4-Flash"
-  api_key: "<your key>"
+  api_key: <API Key>
   model_temperature: 0.1
+deepseek:
+  model_type: "deepseek-v4-flash"  
+  api_key: <API Key>
+  model_temperature: 0.2
 raw_voice:
   file_path: "raw_audio"
 reminder_audio:

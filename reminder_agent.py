@@ -1,6 +1,9 @@
 from base_proxy import BaseProxy
 from typing import Any
 from camel.agents import ChatAgent
+from camel.types import OpenAIBackendRole
+from camel.messages import BaseMessage
+from config_manager import CM
 import utils
 from transitions import Machine, State
 import queue
@@ -28,6 +31,7 @@ from reminder_agent_prompts import (
     REMINDER_TYPE_TEMPLATES,
     SYS_DESC,
     UPDATE_REMINDER_TEMPLATE,
+    USER_LANGUAGE_RULE,
     USER_ACK_CHECKING_TEMPLATE,
 )
 
@@ -100,10 +104,11 @@ class ReminderAgent(BaseProxy):
             {'trigger':'re_notification_sent', 'source':'Remind_Re_Notifying', 'dest':'Remind_Wait_For_User_Ack'},
             {'trigger':'reminder_timeout', 'source':'Remind_No_User_Ack', 'dest':'Remind_No_Ack_Close'},
             {'trigger':'data_received', 'source':'Remind_Wait_For_User_Ack', 'dest':'User_Ack_Checking'},
+            {'trigger':'data_completed', 'source':'User_Ack_Checking', 'dest':'Idle'},
             {'trigger':'user_acknowledged', 'source':'User_Ack_Checking', 'dest':'Remind_Completed'},
             {'trigger':'user_not_acknowledged', 'source':'User_Ack_Checking', 'dest':'Remind_Wait_For_User_Ack'},
             {'trigger':'user_acknowledged_timeout', 'source':'Remind_Wait_For_User_Ack', 'dest':'Remind_No_User_Ack'},
-            {'trigger':'back_to_idle', 'source':['Remind_Completed', 'Remind_Confirmed', 'Remind_No_Ack_Close', 'One_Remind_Cancelled'], 'dest':'Idle'},
+            {'trigger':'back_to_idle', 'source':['Remind_Completed', 'Remind_Confirmed', 'Remind_No_Ack_Close', 'One_Remind_Cancelled', 'Remind_Wait_For_User_Ack'], 'dest':'Idle'},
             {'trigger':'force_idle', 'source':'*', 'dest':'Idle'},
     ]
 
@@ -112,13 +117,29 @@ class ReminderAgent(BaseProxy):
 
     SYS_DESC:str = SYS_DESC
 
-    MAX_NOTIFICATION_TIMES = 3
+    MAX_NOTIFICATION_TIMES = 1
 
     RESPONSE_TIMEOUT = 60  # seconds
 
     USER_ACK_TIMEOUT = 60
 
     RE_TRIGGER_REMINDER_TIMEOUT = 60*2
+
+    def send_message(
+        self,
+        message: str | list,
+        is_reminder_completed: bool = False,
+        play_attention_chime: bool = False,
+        conversation_state: str | None = None,
+    ):
+        super().send_message(
+            message,
+            is_reminder_completed,
+            play_attention_chime,
+            conversation_state,
+        )
+        if conversation_state == "closed":
+            self.__cleanup_chat_history_keep_system()
 
     def init(self, model: Any = None):
         if model is not None:
@@ -139,12 +160,18 @@ class ReminderAgent(BaseProxy):
         self.__inference_executor = threading.Thread(target=self.__inference_loop, daemon=True)
         self.__inference_executor.start()
         self.__scheduler = BlockingScheduler()
+        for reminder in self.__json_obj.get('items', []):
+            try:
+                self.__schedule_reminder(reminder)
+            except (TypeError, ValueError) as e:
+                AgentLogger.error(f"Failed to restore reminder {reminder.get('id', '')}: {e}")
         # self.__tid = threading.Thread(target=self.__scheduler.start, daemon=False)
         # self.__tid.start()
         self.__machine = Machine(model=self, states=self.__states, transitions=self.__transitions, initial='Idle')
         transition_logger = logging.getLogger('transitions')
         self.__active_loop = threading.Thread(target=self.__active_reminder_loop, daemon=True)
         self.__active_loop.start()
+        self.__session_language_detected = None
         transition_logger.setLevel(logging.DEBUG)
 
     def __save_reminder_to_file(self, file_path: str='reminders.json'):
@@ -181,6 +208,8 @@ class ReminderAgent(BaseProxy):
                 else:
                     self.__save_active_reminder_to_file()
             if wait_for_notify_items > 0:
+                #clear all user message from chat history
+                self.__cleanup_chat_history_keep_system()
                 self.reminder_timeup()
             wait_for_notify_items = 0
             self.__active_event.clear()
@@ -208,25 +237,28 @@ class ReminderAgent(BaseProxy):
         self.__active_event.set()
 
     def __refine_scheduler(self):
-        reminder_type = self.__new_reminder.get('reminder_type', '')
-        id = self.__new_reminder.get('id', '')
+        self.__schedule_reminder(self.__new_reminder)
+
+    def __schedule_reminder(self, reminder: dict):
+        reminder_type = reminder.get('reminder_type', '')
+        id = reminder.get('id', '')
         if reminder_type == 'one-shot':
-            date_time_str = self.__new_reminder.get('date_time', '')
+            date_time_str = reminder.get('date_time', '')
             datetime_obj = datetime.strptime(date_time_str, "%Y-%m-%d %H:%M")
             if datetime_obj:
                 self.__scheduler.add_job(self.__job_task, 'date', run_date=datetime_obj, args=[id, reminder_type])
                 AgentLogger.debug(f"One-shot reminder scheduled at {datetime_obj} with content: {id}")
         elif reminder_type == 'recurring':
-            recurring_type = self.__new_reminder.get('recurring_type', '')
+            recurring_type = reminder.get('recurring_type', '')
             match recurring_type:
                 case 'daily':
-                    time_str = self.__new_reminder.get('time', '')
+                    time_str = reminder.get('time', '')
                     hour, minute = utils.parse_time_string(time_str)
                     if hour is not None and minute is not None:
                         self.__scheduler.add_job(self.__job_task, 'cron', hour=hour, minute=minute, args=[id, reminder_type])
                         AgentLogger.debug(f"Daily recurring reminder scheduled at {hour}:{minute} with content: {id}")
                 case 'weekly':
-                    day_of_week = self.__new_reminder.get('day_of_week', '')
+                    day_of_week = reminder.get('day_of_week', '')
                     formated_day_of_week = 'mon'
                     if day_of_week == 'Monday':
                         formated_day_of_week = 'mon'
@@ -242,22 +274,22 @@ class ReminderAgent(BaseProxy):
                         formated_day_of_week = 'sat'
                     elif day_of_week == 'Sunday':
                         formated_day_of_week = 'sun'
-                    time_str = self.__new_reminder.get('time', '')
+                    time_str = reminder.get('time', '')
                     hour, minute = utils.parse_time_string(time_str)
                     if hour is not None and minute is not None:
                         self.__scheduler.add_job(self.__job_task, 'cron', day_of_week=formated_day_of_week, hour=hour, minute=minute, args=[id, reminder_type])
                         AgentLogger.debug(f"Weekly recurring reminder scheduled on {formated_day_of_week} at {hour}:{minute} with content: {id}")
                 case 'monthly':
-                    day_of_month = self.__new_reminder.get('day_of_month', '')
-                    time_str = self.__new_reminder.get('time', '')
+                    day_of_month = reminder.get('day_of_month', '')
+                    time_str = reminder.get('time', '')
                     hour, minute = utils.parse_time_string(time_str)
                     if hour is not None and minute is not None:
                         self.__scheduler.add_job(self.__job_task, 'cron', day=day_of_month, hour=hour, minute=minute, args=[id, reminder_type])
                         AgentLogger.debug(f"Monthly recurring reminder scheduled on day {day_of_month} at {hour}:{minute} with content: {id}")
                 case 'yearly':
-                    month = self.__new_reminder.get('month', '')
-                    day = self.__new_reminder.get('day', '')
-                    time_str = self.__new_reminder.get('time', '')
+                    month = reminder.get('month', '')
+                    day = reminder.get('day', '')
+                    time_str = reminder.get('time', '')
                     hour, minute = utils.parse_time_string(time_str)
                     if hour is not None and minute is not None:
                         self.__scheduler.add_job(self.__job_task, 'cron', month=month, day=day, hour=hour, minute=minute, args=[id, reminder_type])
@@ -311,7 +343,7 @@ class ReminderAgent(BaseProxy):
     def __data_lost_handler(self, response):
         question = utils.extract_json_from_response(response.msg.content)
         json_obj = json.loads(question)
-        self.send_message(json_obj['question'], conversation_state="open")
+        self.send_message(json_obj['response_to_user'], conversation_state="open")
         self.data_lost()
 
     def __response_timeout_handler(self):
@@ -366,6 +398,7 @@ class ReminderAgent(BaseProxy):
 
     def __prompt_with_optional_message(self, base_template: str, data: str | None = None):
         prompt = base_template.format(message=data) if data else base_template
+        prompt = self.__prepend_language_instruction(prompt)
         return self.__chat_agent.step(prompt)
 
     def __load_json_from_response(self, response, context: str) -> dict | None:
@@ -405,7 +438,9 @@ class ReminderAgent(BaseProxy):
         context: str,
         *,
         data_lost_on_failure: bool = False,
+        enforce_language_type: bool = True,
     ) -> tuple[dict | None, Any]:
+        prompt = self.__prepend_language_instruction(prompt, enforce_language_type)
         response = self.__chat_agent.step(prompt)
         result_obj = self.__load_json_from_response(response, context)
         if result_obj is None and data_lost_on_failure:
@@ -418,31 +453,243 @@ class ReminderAgent(BaseProxy):
         context: str,
         *,
         data_lost_on_failure: bool = False,
+        enforce_language_type: bool = True,
         **format_kwargs,
     ) -> tuple[dict | None, Any]:
         return self.__step_json_prompt(
             template.format(**format_kwargs),
             context,
             data_lost_on_failure=data_lost_on_failure,
+            enforce_language_type=enforce_language_type,
         )
+
+    def __contains_any_marker(self, text: str, compact_text: str, markers: list[str]) -> bool:
+        for marker in markers:
+            marker_lower = marker.lower()
+            marker_compact = marker_lower.replace(" ", "")
+            if marker_lower in text or marker_compact in compact_text:
+                return True
+        return False
+
+    def __detect_user_language_type_rule_based(self, data: str | None) -> str:
+        if not data:
+            return "unknown"
+
+        text = data.strip().lower()
+
+        if re.search(r"[\u4e00-\u9fff]", text):
+            return "zh"
+        if re.search(r"[\u3040-\u30ff]", text):
+            return "ja"
+        if re.search(r"[\uac00-\ud7af]", text):
+            return "ko"
+        if re.search(r"[\u0400-\u04ff]", text):
+            return "ru"
+        if re.search(r"[\u0600-\u06ff]", text):
+            return "ar"
+
+        english_markers = [
+            "remind me", "set reminder", "delete", "update", "list", "show", "what", "which",
+        ]
+        spanish_markers = [
+            "recordame", "recuérdame", "recordatorio", "eliminar", "actualizar", "listar",
+        ]
+        french_markers = [
+            "rappelle", "rappel", "supprimer", "modifier", "liste", "affiche",
+        ]
+        german_markers = [
+            "erinner", "erinnerung", "losch", "entfernen", "aktualis", "liste", "zeige",
+        ]
+        portuguese_markers = [
+            "lembrete", "lembre", "apagar", "atualizar", "listar", "mostrar",
+        ]
+        italian_markers = [
+            "promemoria", "ricorda", "elimina", "aggiorna", "mostra", "lista",
+        ]
+        turkish_markers = [
+            "hatirlat", "hatırlat", "sil", "guncelle", "güncelle", "listele", "goster", "göster",
+        ]
+
+        marker_to_language = [
+            (spanish_markers, "es"),
+            (french_markers, "fr"),
+            (german_markers, "de"),
+            (portuguese_markers, "pt"),
+            (italian_markers, "it"),
+            (turkish_markers, "tr"),
+            (english_markers, "en"),
+        ]
+
+        compact_text = re.sub(r"\s+", "", text)
+        for markers, language_code in marker_to_language:
+            if self.__contains_any_marker(text, compact_text, markers):
+                return language_code
+
+        if re.search(r"[a-z]", text):
+            return "en"
+
+        return "unknown"
+
+    def __add_language_type_into_chat_history(self, language_type: str):
+        language_map = {
+            "zh": "Chinese",
+            "en": "English",
+            "es": "Spanish",
+            "fr": "French",
+            "de": "German",
+            "pt": "Portuguese",
+            "it": "Italian",
+            "ja": "Japanese",
+            "ko": "Korean",
+            "ru": "Russian",
+            "ar": "Arabic",
+            "tr": "Turkish",
+            "unknown": "Unknown",
+        }
+        language_name = language_map.get(language_type, "Unknown")
+        context_message = f"[Session Context] User language type: {language_name} ({language_type})"
+        base_msg = BaseMessage.make_assistant_message(
+            role_name="language_detector",
+            content=context_message,
+        )
+        self.__chat_agent.update_memory(message=base_msg, role=OpenAIBackendRole.ASSISTANT)
+        AgentLogger.debug(f"Added language context into chat history: {context_message}")
+
+    def __get_session_language_by_type(self, type:str) -> str:
+        language_map = {
+            "zh": "Chinese",
+            "en": "English",
+            "es": "Spanish",
+            "fr": "French",
+            "de": "German",
+            "pt": "Portuguese",
+            "it": "Italian",
+            "ja": "Japanese",
+            "ko": "Korean",
+            "ru": "Russian",
+            "ar": "Arabic",
+            "tr": "Turkish",
+            "unknown": "Unknown",
+        }
+        return language_map.get(type, "Unknown")
+
+    def __prepend_language_instruction(self, prompt: str, enforce_language_type: bool = True) -> str:
+        if not enforce_language_type:
+            return prompt
+
+        language_type = self.__session_language_detected if self.__session_language_detected else CM.get("system.default_language", "zh")
+        language_name = self.__get_session_language_by_type(language_type)
+        explicit_language_rule = (
+            f"Please fill the field of response_to_user in {language_name}."
+        )
+        return f"{explicit_language_rule}\n{prompt}"
+
+    def __ensure_session_language_context(self, data: str | None):
+        if self.__session_language_detected is not None:
+            return
+        language_type = self.__detect_user_language_type_rule_based(data)
+        self.__session_language_detected = language_type
+        self.__add_language_type_into_chat_history(language_type)
+
+    def __detect_action_type_rule_based(self, data: str | None) -> int | None:
+        if not data:
+            return None
+
+        text = data.strip().lower()
+        compact_text = re.sub(r"\s+", "", text)
+
+        reminder_markers = [
+            "提醒", "闹钟", "备忘", "reminder", "recordatorio", "rappel", "erinnerung",
+            "promemoria", "lembrete", "напомин", "تذكير", "hatirlat",
+        ]
+        list_markers = [
+            "我有哪些", "有哪些", "有什么", "查看", "列出", "列表", "清单", "所有", "全部",
+            "list", "show", "display", "what", "which", "all",
+            "lista", "listar", "mostrar", "quais", "cuáles", "cuales",
+            "liste", "montre", "affiche", "welche", "zeige", "spis", "спис", "какие",
+            "قائمة", "اعرض", "ما", "hangi", "listele", "goster",
+        ]
+        question_markers = ["?", "吗", "么", "哪些", "什么", "多少", "which", "what", "quais", "cuál", "quelle", "welche", "какие", "ما"]
+        delete_markers = [
+            "删除", "删掉", "取消", "去掉", "移除", "delete", "remove", "cancel",
+            "borrar", "eliminar", "supprimer", "losch", "entfernen", "cancell", "rimuov",
+            "удал", "отмен", "حذف", "إلغاء", "sil", "kaldir",
+        ]
+        update_markers = [
+            "修改", "更新", "更改", "改成", "改到", "change", "update", "modify", "edit",
+            "actualizar", "modificar", "cambiar", "mettreajour", "modifier", "andern", "aktualis",
+            "aggiorna", "alterar", "измен", "обнов", "تحديث", "عدل", "guncelle", "degistir",
+        ]
+        create_markers = [
+            "提醒我", "新增", "新建", "创建", "设置提醒", "设个提醒",
+            "remind me", "set reminder", "create reminder", "new reminder", "add reminder",
+            "recordame", "recuérdame", "crear recordatorio", "agregar recordatorio",
+            "rappelle-moi", "ajouter rappel", "creer rappel", "erinnere mich", "erstelle erinnerung",
+            "aggiungi promemoria", "crea promemoria", "lembre-me", "criar lembrete",
+            "напомни", "создай напомин", "ذكرني", "أنشئ تذكير", "beni hatirlat",
+        ]
+
+        has_reminder = self.__contains_any_marker(text, compact_text, reminder_markers)
+        scores = {1: 0, 2: 0, 4: 0, 5: 0}
+
+        if has_reminder:
+            scores[1] += 1
+            scores[4] += 1
+            scores[5] += 1
+
+        if self.__contains_any_marker(text, compact_text, list_markers):
+            scores[1] += 2
+        if self.__contains_any_marker(text, compact_text, question_markers) and has_reminder:
+            scores[1] += 1
+
+        if self.__contains_any_marker(text, compact_text, create_markers):
+            scores[2] += 3
+        if self.__contains_any_marker(text, compact_text, delete_markers):
+            scores[4] += 3
+        if self.__contains_any_marker(text, compact_text, update_markers):
+            scores[5] += 3
+
+        best_action = 1
+        best_score = -1
+        for action, score in scores.items():
+            if score > best_score:
+                best_action = action
+                best_score = score
+        top_count = sum(1 for score in scores.values() if score == best_score and score > 0)
+
+        # Only take deterministic path on high-confidence and non-tie result.
+        if best_score >= 3 and top_count == 1:
+            return best_action
+
+        return None
 
     def __handle_Action_Type_Deciding(self):
         data = utils.combine_data_from_queue(self.__msgQueue)
         AgentLogger.debug(f"Data received for action type deciding: {data}")
-        result_obj, _ = self.__handle_selection_prompt(
-            data=data,
-            template_with_message=ACTION_TYPE_TEMPLATES["with_message"],
-            template_without_message=ACTION_TYPE_TEMPLATES["without_message"],
-            context="action type deciding",
-            key="action_type",
-        )
-        if result_obj is None:
-            return
+        # self.__ensure_session_language_context(data)
+        self.__session_language_detected = self.__detect_user_language_type_rule_based(data)
+        action_type = self.__detect_action_type_rule_based(data)
+        result_obj = None
 
-        action_type = int(result_obj["action_type"])
+        if action_type is None:
+            result_obj, _ = self.__handle_selection_prompt(
+                data=data,
+                template_with_message=ACTION_TYPE_TEMPLATES["with_message"],
+                template_without_message=ACTION_TYPE_TEMPLATES["without_message"],
+                context="action type deciding",
+                key="action_type",
+            )
+            if result_obj is None:
+                return
+            action_type = int(result_obj["action_type"])
+        else:
+            AgentLogger.debug(f"Rule-based action type matched: {action_type}")
+            self.__add_user_msg_into_chat_history(data)
+
         if action_type == 0:
             AgentLogger.debug("Action type can't be decided.")
-            self.send_message(result_obj.get("response_to_user", ""), conversation_state="open")
+            response_to_user = result_obj.get("response_to_user", "") if result_obj else ""
+            self.send_message(response_to_user, conversation_state="closed")
             self.data_lost()
         elif action_type == 1:
             AgentLogger.debug("Action type is to list all reminders.")
@@ -453,7 +700,8 @@ class ReminderAgent(BaseProxy):
             self.new_reminder()
         elif action_type == 3:
             AgentLogger.debug("Action type is to create a reminder but the information is not clear.")
-            self.send_message(result_obj["response_to_user"], conversation_state="open")
+            response_to_user = result_obj.get("response_to_user", "") if result_obj else ""
+            self.send_message(response_to_user, conversation_state="open")
             self.data_lost()
         elif action_type == 4:
             AgentLogger.debug("Action type is to delete a reminder.")
@@ -676,8 +924,15 @@ class ReminderAgent(BaseProxy):
             self.need_confirm()
             self.send_message(result_obj["response_to_user"], conversation_state="open")
         else:
+            #result_obj, _ = self.__step_json_template(
+            #REMINDER_CONFIRM_TEMPLATES["with_message"],
+            #"reminder confirming",
+            #user_response=json.dumps(self.__new_reminder, ensure_ascii=False),
+            #)
             self.data_confirmed()
             self.send_message(result_obj["response_to_user"], True, conversation_state="closed")
+        if result_obj is None:
+            return
 
     def __handle_reminder_confirming(self):
         data = utils.combine_data_from_queue(self.__msgQueue)
@@ -717,16 +972,20 @@ class ReminderAgent(BaseProxy):
         result_obj, _ = self.__step_json_template(
             ACTIVE_REMINDER_ABSTRACT_TEMPLATE,
             "active reminder messages",
+            enforce_language_type=False,
             active_reminders=json.dumps(self.__active_json_obj, ensure_ascii=False),
         )
         if result_obj is None:
             return
         for message in result_obj.get("reminder_message", []):
-            self.send_message(message, False, play_attention_chime=True, conversation_state="open")
+            self.send_message(message, False, play_attention_chime=True, conversation_state="closed")
+
+        self.__clear_active_reminders()
+        self.back_to_idle()
 
     def __handle_remind_re_notifying(self):
         AgentLogger.debug("Re-notifying the active reminder.")
-        self.__handle_reminder_wait_for_user_ack()
+        # self.__handle_reminder_wait_for_user_ack()
         self.re_notification_sent()
     
     def __handle_reminder_completed(self):
@@ -739,8 +998,7 @@ class ReminderAgent(BaseProxy):
         if result_obj is not None:
             self.send_message(result_obj["response_to_user"], True, conversation_state="closed")
 
-        for reminder in self.__active_json_obj['items'][:]:
-            self.__active_json_obj['items'].remove(reminder)
+        self.__clear_active_reminders()
         self.__cleanup_chat_history()
         self.back_to_idle()
 
@@ -764,15 +1022,36 @@ class ReminderAgent(BaseProxy):
         )
         if result_obj is None:
             return
-        if result_obj["user_acknowledged"] == 1:
+        if result_obj["user_acknowledged"] == 1 or result_obj["user_acknowledged"] == True:
             self.__clear_active_reminders()
             self.user_acknowledged()
         else:
-            self.user_not_acknowledged()
+            self.force_idle()
 
     def __cleanup_chat_history(self):
-        self.__chat_agent.clear_memory()
+        self.__cleanup_chat_history_keep_system()
         AgentLogger.debug("Chat history cleared.")
+
+    def __cleanup_chat_history_keep_system(self):
+        agent_memory = self.__chat_agent.memory
+        m_records = agent_memory.retrieve()
+        if not m_records:
+            return
+
+        system_records = [
+            record.memory_record
+            for record in m_records
+            if record.memory_record.role_at_backend == OpenAIBackendRole.SYSTEM
+        ]
+
+        agent_memory.clear()
+        if system_records:
+            agent_memory.write_records(system_records)
+    
+    def __add_user_msg_into_chat_history(self, message: str):
+        base_msg = BaseMessage.make_user_message(role_name="user", content=message)
+        self.__chat_agent.update_memory(message=base_msg, role=OpenAIBackendRole.USER)
+        AgentLogger.debug(f"Added user message into chat history: {message}")
 
     def on_enter_Type_Deciding(self):
         AgentLogger.debug("Entering Type_Deciding state.")
@@ -845,6 +1124,7 @@ class ReminderAgent(BaseProxy):
     def on_enter_Idle(self):
         AgentLogger.debug("Entering Idle state.")
         self.__new_reminder = {}
+        self.__session_language_detected = None
 
     def on_enter_Action_Reminder_List(self):
         AgentLogger.debug("Entering Action_Reminder_List state.")

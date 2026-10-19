@@ -2,7 +2,8 @@ import re
 import queue
 import uuid
 from datetime import datetime, timedelta
-import simpleaudio as sa
+import subprocess
+from audio_play import request_priority_wav_playback
 
 def abstract_info_from_response(response: str) -> str:
     """
@@ -200,18 +201,20 @@ def try_parse_relative_datetime(text: str, reference_time: datetime | None = Non
 
     return target_time.strftime("%Y-%m-%d %H:%M")
 
-def play_wav(file_path: str):
+def play_wav(file_path: str, priority: int = 0):
     """
     Play a WAV audio file.
 
     Args:
         file_path (str): The path to the WAV file.
     """
-    try:
-        wave_obj = sa.WaveObject.from_wave_file(file_path)
-        wave_obj.play()
-    except Exception as e:
-        print(f"Error playing WAV file: {e}")
+    if request_priority_wav_playback(file_path, priority):
+        return
+
+    # Fallback path when AudioPlay has not been initialized.
+    paras = ["aplay", "-D", "plughw:Array,0"]
+    paras.append(file_path)
+    subprocess.run(paras)
 
 def remove_non_printable(text: str) -> str:
     return ''.join(ch for ch in text if ch.isprintable())

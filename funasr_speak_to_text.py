@@ -3,6 +3,7 @@ from config_manager import CM
 import pickle
 from funasr import AutoModel
 import numpy as np
+import time
 
 class FunASRSpeechToText(SpeechToText):
     def _config(self):
@@ -16,6 +17,8 @@ class FunASRSpeechToText(SpeechToText):
             audio = pickle.loads(raw_audio)
             # For funASR, sample rate: 16000, channel: 1, 16le
             audio_data = np.frombuffer(audio, np.int16).flatten().astype(np.float32) / 32768.0
+            print(f'before speech to text {time.time()}')
             text = self._model.generate(audio_data, sample_rate=16000)
-            if text:
-                self._text_queue.put(text[0]['text'])
+            print(f'after speech to text {time.time()}')
+            result = text[0].get('text') if text else None
+            self._handle_result(result)

@@ -60,10 +60,10 @@ class ConfigManager:
     
     def create_model(self):
         return ModelFactory.create(
-            model_platform=ModelPlatformType.ZHIPU,
-            model_type=self.get("zhipu.model_type", ""),
-            api_key=self.get("zhipu.api_key", ""),
-            model_config_dict={"temperature": self.get("zhipu.model_temperature", 0.1)}
+            model_platform=ModelPlatformType.DEEPSEEK,
+            model_type=self.get("deepseek.model_type", ""),
+            api_key=self.get("deepseek.api_key", ""),
+            model_config_dict={"temperature": self.get("deepseek.model_temperature", 0.1)}
         )
 
 CM = ConfigManager()

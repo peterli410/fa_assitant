@@ -25,5 +25,5 @@ class WhisperSpeechToText(SpeechToText):
                 best_of=5,
                 condition_on_previous_text=True,
                 )
-            self._text_queue.put(text['text'])
+            self._handle_result(text.get('text'))
     
