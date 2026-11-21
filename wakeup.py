@@ -48,9 +48,17 @@ class BaseWakeUp(ABC):
     def stop(self):
         self._is_running = False
         if self._stream is not None and self._owns_stream:
-            self._stream.stop_stream()
-            self._stream.close()
+            try:
+                self._stream.stop_stream()
+            except Exception:
+                logger.exception("failed to stop wake-up audio stream")
+            try:
+                self._stream.close()
+            except Exception:
+                logger.exception("failed to close wake-up audio stream")
             self._stream = None
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
         self._release()
 
     def _word_detect_task(self):

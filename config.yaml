@@ -20,7 +20,7 @@ wake_up:
   debounce_seconds: 0.8
   picovoice:
     api_key: <Your API KEY>
-    config_path: <Relative path to the project root, such as "Black-Eye_en_raspberry-pi_v4_0_0/Black-Eye_en_raspberry-pi_v4_0_0.ppn">
+    config_path: <Relative path to the project root, for example "Black-Eye_en_raspberry-pi_v4_0_0/Black-Eye_en_raspberry-pi_v4_0_0.ppn">
     sensitive: 0.5
   openwakeword:
     model_paths:
@@ -44,25 +44,54 @@ speak_to_text:
 text_to_speak:
   repo_id:  "hexgrad/Kokoro-82M-v1.1-zh"
   sample_rate: 24000
-ollama:
-  model_type: "gemma3:270m"
-  model_temperature: 0.4
-azure:
-  model_type: <model name>
-  api_version: <API version>
-  api_key: <API Key>
-  azure_deployment_name: <deployment name>
-  url: <base URL>
-  model_temperature: 0.4
-zhipu:
-  model_type: "GLM-4-Flash"
-  api_key: <API Key>
-  model_temperature: 0.1
-deepseek:
-  model_type: "deepseek-v4-flash"  
-  api_key: <API Key>
-  model_temperature: 0.2
+inference_model:
+  model_provider: "deepseek"
+  ollama:
+    model_type: "gemma3:270m"
+    model_temperature: 0.4
+  azure:
+    model_type: <model name>
+    api_version: <API version>
+    api_key: <API Key>
+    azure_deployment_name: <deployment name>
+    url: <base URL>
+    model_temperature: 0.4
+  zhipu:
+    model_type: "GLM-4-Flash"
+    api_key: <API Key>
+    model_temperature: 0.1
+  deepseek:
+    model_type: "deepseek-v4-flash"  
+    api_key: <sk-xxxxxxxxxxxxxxxxxxxxxx>
+    model_temperature: 0.2
+  openai:
+    model_type: "gpt-6-luna"
+    api_key: <sk-xxxxxxxxxxxxxxxxxxxxxx>
+    base_url: "https://api.openai.com/v1"
 raw_voice:
   file_path: "raw_audio"
 reminder_audio:
   attention_chime: "station_chime.wav"
+mcp:
+  servers:
+    # Optional NAS/DLNA MCP server. Mount the NAS first and keep this mapping
+    # consistent: --nas-root is the local mounted directory, while --nas-base-url
+    # is the TV-accessible HTTP(S) URL for the same files and relative paths.
+    # --database belongs on a local disk, --timezone controls date searches, and
+    # --source-ip is the assistant host's LAN IPv4 address for SSDP discovery.
+    # Replace all example paths and addresses for this installation.
+    nas_dlna:
+      command: <Your python of .venv, for example :/home/pi/family_door_1/fa_assistant/.venv/bin/python3>
+      args:
+        - "nas_dlna_mcp_server.py"
+        - "--nas-root"
+        - "<Your NAS path, for example: /mnt/nas-photo>"
+        - "--nas-base-url"
+        - "<Your http address for photo, for example: http://192.168.0.200:8000/>"
+        - "--database"
+        - "nas_media_photo_index.sqlite3"
+        - "--timezone"
+        - "Asia/Shanghai"
+        - "--source-ip"
+        - "<You device IP, for example: 192.168.0.19>"
+      cwd: "."

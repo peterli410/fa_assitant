@@ -1,7 +1,6 @@
 import yaml
 from pathlib import Path
-from camel.models import ModelFactory
-from camel.types import ModelPlatformType
+from langchain_openai import AzureChatOpenAI, ChatOpenAI
 
 class ConfigManager:
     def __init__(self, __config_path='config.yaml'):
@@ -47,23 +46,31 @@ class ConfigManager:
         __config[keys[-1]] = value
         self.__save_config()
     
-    # def create_model(self):
-    #     return ModelFactory.create(
-    #         model_platform=ModelPlatformType.AZURE,
-    #         model_type=self.get("azure.model_type", ""),
-    #         api_version=self.get("azure.api_version", ""),
-    #         api_key=self.get("azure.api_key", ""),
-    #         url=self.get("azure.url", ""),
-    #         azure_deployment_name=self.get("azure.azure_deployment_name", ""),
-    #         model_config_dict={"temperature": self.get("azure.model_temperature", 0.4)}
-    #     )
-    
     def create_model(self):
-        return ModelFactory.create(
-            model_platform=ModelPlatformType.DEEPSEEK,
-            model_type=self.get("deepseek.model_type", ""),
-            api_key=self.get("deepseek.api_key", ""),
-            model_config_dict={"temperature": self.get("deepseek.model_temperature", 0.1)}
-        )
+        provider = self.get("inference_model.model_provider", "deepseek")
+        if provider == "deepseek":
+            return ChatOpenAI(
+                model=self.get(f"inference_model.{provider}.model_type", ""),
+                api_key=self.get(f"inference_model.{provider}.api_key", ""),
+                base_url=self.get(f"inference_model.{provider}.base_url", "https://api.deepseek.com"),
+                temperature=self.get(f"inference_model.{provider}.model_temperature", 0.1),
+            )
+        elif provider == "azure":
+            return AzureChatOpenAI(
+                model=self.get(f"inference_model.{provider}.model_type", ""),
+                api_version=self.get(f"inference_model.{provider}.api_version", ""),
+                api_key=self.get(f"inference_model.{provider}.api_key", ""),
+                azure_endpoint=self.get(f"inference_model.{provider}.url", ""),
+                azure_deployment=self.get(f"inference_model.{provider}.azure_deployment_name", ""),
+                temperature=self.get(f"inference_model.{provider}.model_temperature", 0.4),
+            )
+        elif provider == "openai":
+            return ChatOpenAI(
+                model=self.get(f"inference_model.{provider}.model_type", ""),
+                api_key=self.get(f"inference_model.{provider}.api_key", ""),
+                base_url=self.get(f"inference_model.{provider}.base_url", ""),
+                temperature=self.get(f"inference_model.{provider}.model_temperature", 0.4),
+            )
+        raise ValueError(f"Unsupported inference model provider: {provider}")
 
 CM = ConfigManager()

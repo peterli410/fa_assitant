@@ -7,13 +7,22 @@ class SpeechToText:
         self._audio_queue = audio_queue
         self._text_queue = text_queue
         self._empty_callback = empty_callback
+        self._stop_event = threading.Event()
+        self._thread = None
         self._config()
     
     def _config(self):
         pass
 
     def start(self):
-        threading.Thread(target=self._process_audio).start()
+        self._thread = threading.Thread(target=self._process_audio, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        self._audio_queue.put(None)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
 
     def _process_audio(self):
         pass
