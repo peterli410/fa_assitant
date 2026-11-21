@@ -12,6 +12,8 @@ class WhisperSpeechToText(SpeechToText):
         while True:
             raw_audio = self._audio_queue.get()
             if raw_audio is None:
+                if self._stop_event.is_set():
+                    break
                 continue
             audio = pickle.loads(raw_audio)
             #For whisper, sample rate: 16000, channel: 1, 16le

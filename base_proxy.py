@@ -2,20 +2,9 @@ from abc import ABC, abstractmethod
 from typing import Any
 from config_manager import CM
 from communicate_channel import CommunicateClient
-# from camel.models import ModelFactory
-# from camel.types import ModelPlatformType
 import json
 
 class BaseProxy(ABC):
-
-    # llam_model = ModelFactory.create(
-    #         model_platform=ModelPlatformType.OLLAMA,
-    #         model_type=CM.get("ollama.model_type", "qwen3:1.7b"),
-    #         model_config_dict={"temperature": CM.get("ollama.model_temperature", 0.4)},
-    # )
-
-    # llam_model = CM.create_model(
-    # )
 
     def __init__(self):
         self.__communicate_handler = CommunicateClient(self._handle_recv_msg)

@@ -1,5 +1,9 @@
-import time
 import os
+import queue
+import signal
+import threading
+from pathlib import Path
+from queue import Queue
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
 # os.environ["ALSA_OUTPUT_PCM"]="respeaker_play"
@@ -7,58 +11,15 @@ os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 os.environ["PA_HOSTAPI_ORDER"]="alsa,jack,oss"
 os.environ["PA_ALSA_PLUGHW"]="1"
 
-from wakeup_by_button import create_wakeup_by_button
-from communicate_channel import CommunicateServer
-from base_proxy import BaseProxy
-import threading
-from multiprocessing import Queue
-from text_to_speak import TextToSpeech
-from audio_play import AudioPlay
-import pyaudio
-from pyaudio import PyAudio
-from speak_to_text import SpeechToText
-from audio_record import AudioRecord
-# from camel.models import ModelFactory
-# from camel.types import ModelPlatformType
 from config_manager import CM
-from camel.agents import ChatAgent
-from camel.messages import BaseMessage
-from camel.types import OpenAIBackendRole
-from wakeup import create_wakeup
-# from shared_audio_stream import SharedAudioDistributor
+from langchain_chat_agent import LangChainChatAgent
 from transitions import Machine, State
-import utils
-import json
 from logger_output import AgentLogger
-import os
-from websockets.exceptions import ConnectionClosedError
-from control_msg_const import ControlMsgConst
-import speech_to_text_factory
-import time
+from agent_orchestrator import MCPToolOrchestrator
+from mcp_agent_client import MCPAgentClient, default_server_configs
+from wakeup_by_button import create_wakeup_by_button
 
 class AgentManager:
-    SYS_DESC_TEMPLATE = """
-    You are AgentManager, the router and help layer for a multi-agent assistant.
-    Route user tasks to the best online specialist using recent dialogue, each agent's self-introduction, and the user's latest intent.
-    Each agent has a stable `agent_id`, but its availability may change.
-    Only route to agents whose status is `online`; if the best agent is offline, choose another suitable online agent if possible.
-    Treat `MemoryAgent`, `ReminderAgent`, and `TalkAgent` as assistant-side specialists, not as users.
-    Users may switch tasks at any time, even if a previous specialist conversation is not finished.
-    Use recent conversation context to resolve references like "that one", "yes", or "do it", but do not assume the message belongs to the same agent unless the meaning supports that.
-    Specialist responsibilities:
-    - `ReminderAgent`: create, list, delete, confirm, cancel, and acknowledge reminders, alarms, schedules, and time-based tasks.
-    - `MemoryAgent`: save, retrieve, list, update, and delete local saved personal memories, such as stored phone numbers, addresses, preferences, and notes.
-    - `TalkAgent`: general chat, public knowledge, writing, weather, latest news, current events, internet/realtime information, and model/web answers.
-    Route public knowledge to `TalkAgent`; route saved/local personal memory to `MemoryAgent`.
-    Global reset detection:
-    - A reset command means the user wants to stop the current conversation, stop speaking, reset all agents, close the machine, be quiet, cancel everything, or return the assistant to idle.
-    - Do not treat ordinary content mentions as reset commands, such as "how do I reset a phone?".
-    - Do not treat cancelling only a specific reminder, memory, or task as a global reset.
-    Help handling:
-    - A help request asks about abilities, responsibilities, commands, usage, or what the assistant can do.
-    - Help responses must be concise, in the user's language, and explain the three specialists plus reset/idle commands.
-    - If the user's request is unclear, briefly say that first, then provide help.
-    """
     __states = [
             State(name = 'Idle', on_enter=['on_enter_idle']),
             State(name = 'Speaking', on_enter=['on_enter_speaking']),
@@ -67,12 +28,10 @@ class AgentManager:
     ]
     __transitions = [
                 {'trigger': 'wake_up', 'source': 'Idle', 'dest': 'Listening'},
-                {'trigger': 'wake_up', 'source': 'Listening', 'dest': 'Listening'},
                 {'trigger': 'start_listening', 'source': 'Idle', 'dest': 'Listening'},
                 {'trigger': 'start_listening', 'source': 'Listening', 'dest': 'Listening'},
                 {'trigger': 'start_speaking', 'source': 'Idle', 'dest': 'Speaking'},
                 {'trigger': 'start_speaking', 'source': 'Listening', 'dest': 'Speaking'},
-                {'trigger': 'wake_up', 'source': 'Speaking', 'dest': 'Listening'},
                 {'trigger': 'start_listening', 'source': 'Speaking', 'dest': 'Listening'},
                 {'trigger': 'timeout', 'source':'Listening', 'dest':'Idle'},
                 {'trigger': 'process', 'source': ['Listening', 'Speaking', 'Idle'], 'dest': 'Processing'},
@@ -80,41 +39,40 @@ class AgentManager:
                 {'trigger': 'start_speaking', 'source': 'Processing', 'dest': 'Speaking'},
                 {'trigger': 'reset', 'source': 'Processing', 'dest': 'Idle'},
                 {'trigger': 'timeout', 'source': 'Processing', 'dest': 'Idle'},
-                {'trigger': 'wake_up', 'source': 'Processing', 'dest': 'Listening'},
                 {'trigger': 'reset', 'source': 'Speaking', 'dest': 'Idle'},
                 {'trigger': 'reset', 'source': 'Idle', 'dest': 'Idle'},
                 {'trigger':'reset', 'source':'Listening', 'dest':'Idle'}
     ]
     def __init__(self):
-        self.__agents = []
-        self.__agent_count = 0
-        self.__last_routed_agent_id = None
-        self.__last_agent_response = ""
-        self.__active_agent_id = None
-        self.__active_agent_open = False
         self.__recent_dialogue = []
-        self.__communicate_channel_tid = CommunicateServer()
-        self.__communicate_channel_tid.start(self.__msg_handler)
+        self.__stop_event = threading.Event()
+        self.__wakeup_lock = threading.Lock()
+        self.__closed = False
+        self.__utils = __import__("utils")
+        from audio_play import AudioPlay
+        from audio_record import AudioRecord
+        from pyaudio import PyAudio
+        from text_to_speak import SpeechRequest, TextToSpeech
+        from wakeup import create_wakeup
+        # from wakeup_by_button import create_wakeup_by_button
+        import speech_to_text_factory
+
+        self.__PyAudio = PyAudio
+        self.__AudioPlay = AudioPlay
+        self.__AudioRecord = AudioRecord
+        self.__wakeup_by_button = CM.get("wake_up.wakeup_by_button", False)
+        self.__SpeechRequest = SpeechRequest
         self.__text2speach_queue = Queue()
         self.__audio_play_queue = Queue()
         self.__audio_record_queue = Queue()
         self.__speach2text_queue = Queue()
+        self.__notification_ack_queue = Queue()
+        self.__notification_ids_queued = set()
+        self.__notification_lock = threading.Lock()
+        self.__notification_stop = threading.Event()
+        self.__initialize_usb_monitor()
         self.__pa = PyAudio()
-        shared_sample_rate = CM.get("audio_record.sample_rate")
-        shared_chunk_size = int(shared_sample_rate * CM.get("audio_record.chunk_duration_ms") / 1000)
-        # self.__shared_audio = SharedAudioDistributor(
-        #     self.__pa,
-        #     rate=shared_sample_rate,
-        #     channels=CM.get("audio_record.channels"),
-        #     frames_per_buffer=shared_chunk_size,
-        #     sample_format=pyaudio.paInt16,
-        # ).start()
-        # audio_record_reader = self.__shared_audio.create_reader(
-        #     max_buffer_seconds=CM.get("audio_record.shared_buffer_seconds", 8.0)
-        # )
-        # wakeup_reader = self.__shared_audio.create_reader(
-        #     max_buffer_seconds=CM.get("wake_up.shared_buffer_seconds", 30.0)
-        # )
+        self.__audio_device_connected = bool(self.__respeaker_usb_paths)
         self.__audio_play = AudioPlay(self.__audio_play_queue, self.__pa, self.__play_empty_callback)
         # self.__audio_play.start()
         self.__text2speak = TextToSpeech(self.__audio_play_queue, self.__text2speach_queue, self.__audio_play)
@@ -127,116 +85,183 @@ class AgentManager:
             self.__speech_to_text_empty_callback,
         )
         self.__speech_to_text.start()
-        if CM.get("wake_up.wakeup_by_button", False):
+        if self.__wakeup_by_button:
             self.__wakeup_obj = create_wakeup_by_button(self.__wakeup_check)
         else:
             self.__wakeup_obj = create_wakeup(self.__pa, self.__wakeup_check)
+        
         self.__wakeup_obj.start()
         self.__machine = Machine(model=self, states=self.__states, transitions=self.__transitions, initial='Idle')
         self.__timer = None
         self.__is_last_session_end = False
 
-        # llam_model = ModelFactory.create(
-        #     model_platform=ModelPlatformType.OLLAMA,
-        #     model_type=CM.get("ollama.model_type", "qwen3:1.7b"),
-        #     model_config_dict={"temperature": CM.get("ollama.model_temperature", 0.4)})
-
-        # llam_model = ModelFactory.create(
-        #     model_platform=ModelPlatformType.AZURE,
-        #     model_type=CM.get("azure.model_type", ""),
-        #     api_version=CM.get("azure.api_version", "2024-06-01"),
-        #     api_key=CM.get("azure.api_key", ""),
-        #     url=CM.get("azure.url", ""),
-        #     azure_deployment_name=CM.get("azure.azure_deployment_name", ""),
-        #     model_config_dict={"temperature": CM.get("azure.model_temperature", 0.4)},
-        # )
-        self.__chat_agent = ChatAgent(
-            system_message=self.SYS_DESC_TEMPLATE,
-            message_window_size=10,
-            model=CM.create_model(),
-            token_limit=8192, #change base on your input size
+        self.__chat_agent = LangChainChatAgent(
+            system_message=MCPToolOrchestrator.SYSTEM_INSTRUCTIONS,
+            message_window_size=4,
+            model=CM.create_model()
         )
+        self.__mcp_client = MCPAgentClient(self.__get_mcp_server_configs())
+        self.__mcp_client.start()
+        self.__orchestrator = MCPToolOrchestrator(self.__chat_agent, self.__mcp_client)
+        self.__notification_thread = threading.Thread(target=self.__poll_reminders, daemon=True)
+        self.__notification_ack_thread = threading.Thread(target=self.__acknowledge_notifications, daemon=True)
+        self.__notification_thread.start()
+        self.__notification_ack_thread.start()
+        self.__audio_device_monitor_thread = threading.Thread(
+            target=self.__monitor_audio_device, daemon=True,
+        )
+        self.__audio_device_monitor_thread.start()
         AgentLogger.debug("AgentManager initialized.")
 
-    def __find_agent_by_websocket(self, websocket):
-        for agent in self.__agents:
-            if agent.get('websocket') == websocket:
-                return agent
-        return None
+    @staticmethod
+    def __has_respeaker_device(pa):
+        for index in range(pa.get_device_count()):
+            device = pa.get_device_info_by_index(index)
+            if "respeaker" in str(device.get("name", "")).casefold():
+                return True
+        return False
 
-    def __find_agent_by_name(self, name: str):
-        for agent in self.__agents:
-            if agent.get('name') == name:
-                return agent
-        return None
+    def __initialize_usb_monitor(self):
+        import pyudev
 
-    def __build_agent_registry_desc(self) -> str:
-        agent_desc_list = []
-        for agent in sorted(self.__agents, key=lambda item: item['id']):
-            agent_desc_list.append(
-                json.dumps(
-                    {
-                        "agent_id": agent["id"],
-                        "name": agent.get("name", "N/A"),
-                        "self_introduction": agent.get("self_introduction", "N/A"),
-                        "status": agent.get("status", "offline"),
-                    },
-                    ensure_ascii=False,
-                )
+        self.__udev_context = pyudev.Context()
+        self.__usb_monitor = pyudev.Monitor.from_netlink(self.__udev_context)
+        self.__usb_monitor.filter_by(subsystem="usb", device_type="usb_device")
+        # Subscribe before enumerating so a reconnect during startup is not lost.
+        self.__usb_monitor.start()
+        self.__respeaker_usb_paths = {
+            device.sys_path
+            for device in self.__udev_context.list_devices(
+                subsystem="usb", DEVTYPE="usb_device",
             )
-        return self.SYS_DESC_TEMPLATE + "\nAvailable agent registry:\n" + "\n".join(agent_desc_list)
+            if self.__is_respeaker_usb_device(device)
+        }
 
-    def __clear_latest_agent_memory(self):
-        agent_memory = self.__chat_agent.memory
-        m_records = agent_memory.retrieve()
-        # Clear the latest memory record
-        if m_records:
-            #Delete the latest record, then assign the rest ones to new_records
-            new_records = m_records[:-1]
-            #Extract memory_record from each item of new_records, then save into new_records
-            new_records = [record.memory_record for record in new_records]
-            agent_memory.clear()
-            agent_memory.write_records(new_records)
+    @staticmethod
+    def __is_respeaker_usb_device(device):
+        if device.device_type != "usb_device":
+            return False
+        if "respeaker" in device.properties.get("ID_MODEL", "").casefold():
+            return True
+        try:
+            return "respeaker" in device.attributes.asstring("product").casefold()
+        except (KeyError, FileNotFoundError):
+            # USB devices may disappear before their attributes can be read.
+            return False
+        except OSError as error:
+            AgentLogger.error(f"Failed to read USB product descriptor {device.sys_path}: {error}")
+        return False
 
-    def __clear_non_system_agent_memory(self):
-        agent_memory = self.__chat_agent.memory
-        m_records = agent_memory.retrieve()
-        if not m_records:
-            return
+    def __handle_usb_event(self, device):
+        if device.action == "remove":
+            # Removed devices no longer have readable sysfs product attributes.
+            if device.sys_path in self.__respeaker_usb_paths:
+                self.__respeaker_usb_paths.remove(device.sys_path)
+                self.__audio_device_connected = False
+                AgentLogger.info("ReSpeaker USB audio device disconnected (udev).")
+        elif device.action == "add" and self.__is_respeaker_usb_device(device):
+            if device.sys_path not in self.__respeaker_usb_paths:
+                self.__respeaker_usb_paths.add(device.sys_path)
+                self.__audio_device_connected = False
+                AgentLogger.info("ReSpeaker USB audio device connected (udev).")
 
-        system_records = [
-            record.memory_record
-            for record in m_records
-            if record.memory_record.role_at_backend == OpenAIBackendRole.SYSTEM
-        ]
+    def __monitor_audio_device(self):
+        while not self.__stop_event.is_set():
+            try:
+                device = self.__usb_monitor.poll(timeout=2.0)
+                if self.__stop_event.is_set():
+                    break
+                if device is not None:
+                    self.__handle_usb_event(device)
+                    continue
+                # Allow ALSA to register the card and retry if it is not ready yet.
+                if self.__respeaker_usb_paths and not self.__audio_device_connected:
+                    self.__reinitialize_audio()
+            except Exception as error:
+                AgentLogger.error(f"ReSpeaker udev monitoring or audio recovery failed: {error}")
+                self.__stop_event.wait(2.0)
 
-        agent_memory.clear()
-        if system_records:
-            agent_memory.write_records(system_records)
+    def __reinitialize_audio(self):
+        AgentLogger.info("ReSpeaker USB audio device reconnected; reinitializing audio.")
+        self.__wakeup_lock.acquire()
+        old_pa = self.__pa
+        old_wakeup = self.__wakeup_obj
+        pa = None
+        audio_play = None
+        audio_record = None
+        wakeup_obj = None
+        try:
+            self.__text2speak.deactivate()
+            if not self.__wakeup_by_button:
+                old_wakeup.stop()
+            self.__audio_record.stop()
+            self.__audio_play.close()
+            try:
+                old_pa.terminate()
+            except Exception as error:
+                AgentLogger.error(f"Failed to terminate previous PyAudio instance: {error}")
 
-    def __refresh_agent_registry(self):
-        self.__chat_agent.update_system_message(self.__build_agent_registry_desc(), reset_memory=True)
+            pa = self.__PyAudio()
+            if not self.__has_respeaker_device(pa):
+                raise RuntimeError("ReSpeaker USB device is not yet available to PortAudio.")
+            audio_play = self.__AudioPlay(
+                self.__audio_play_queue, pa, self.__play_empty_callback,
+            )
+            audio_record = self.__AudioRecord(
+                self.__audio_record_queue, pa,
+                self.__silent_callback, self.__no_voice_detect_callback,
+            )
+            audio_record.start()
+            if not self.__wakeup_by_button:
+                from wakeup import create_wakeup
+                wakeup_obj = create_wakeup(pa, self.__wakeup_check)
 
-    def __find_agent_by_id(self, agent_id: int):
-        for agent in self.__agents:
-            if agent.get("id") == agent_id:
-                return agent
-        return None
+            self.__pa = pa
+            self.__audio_play = audio_play
+            self.__audio_record = audio_record
+            self.__text2speak.set_audio_play_handle(audio_play)
+            if wakeup_obj is not None:
+                self.__wakeup_obj = wakeup_obj.start()
 
-    def __find_online_agent_by_name(self, name: str):
-        for agent in self.__agents:
-            if (
-                agent.get("name") == name
-                and agent.get("status") == "online"
-                and agent.get("websocket") is not None
-            ):
-                return agent
-        return None
+            if self.state == "Listening":
+                audio_record.activate()
+            if self.state == "Speaking":
+                self.__text2speak.activate()
+            self.__audio_device_connected = True
+        except Exception:
+            if wakeup_obj is not None:
+                try:
+                    wakeup_obj.stop()
+                except Exception as error:
+                    AgentLogger.error(f"Failed to stop replacement wake-up listener: {error}")
+            if audio_record is not None:
+                try:
+                    audio_record.stop()
+                except Exception as error:
+                    AgentLogger.error(f"Failed to stop replacement audio recorder: {error}")
+            if audio_play is not None:
+                try:
+                    audio_play.close()
+                except Exception as error:
+                    AgentLogger.error(f"Failed to close replacement audio player: {error}")
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception as error:
+                    AgentLogger.error(f"Failed to terminate replacement PyAudio instance: {error}")
+            raise
+        finally:
+            self.__wakeup_lock.release()
 
-    def __update_agent_memory(self, name, message):
-        msg = f"{name}: {message}"
-        base_msg = BaseMessage.make_assistant_message(role_name=name, content=msg)
-        self.__chat_agent.update_memory(message=base_msg, role=OpenAIBackendRole.ASSISTANT)
+    def __get_mcp_server_configs(self):
+        configs = default_server_configs(Path(__file__).resolve().parent)
+        overrides = CM.get("mcp.servers", {})
+        if isinstance(overrides, dict):
+            for name, override in overrides.items():
+                if isinstance(override, dict):
+                    configs.setdefault(name, {})
+                    configs[name].update(override)
+        return configs
 
     def __append_recent_dialogue(self, role: str, speaker: str, content: str):
         turn = {
@@ -247,165 +272,31 @@ class AgentManager:
         self.__recent_dialogue.append(turn)
         self.__recent_dialogue = self.__recent_dialogue[-8:]
 
-    def __format_recent_dialogue(self) -> str:
-        if not self.__recent_dialogue:
-            return "No recent dialogue."
-        lines = []
-        for turn in self.__recent_dialogue[-8:]:
-            lines.append(
-                json.dumps(
-                    {
-                        "role": turn["role"],
-                        "speaker": turn["speaker"],
-                        "content": turn["content"],
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        return "\n".join(lines)
-
-    def __get_last_agent_context(self) -> str:
-        if self.__last_routed_agent_id is None:
-            return "No agent is currently handling an open thread."
-        agent = self.__find_agent_by_id(self.__last_routed_agent_id)
-        if agent is None:
-            return "No agent is currently handling an open thread."
-        return json.dumps(
-            {
-                "agent_id": agent.get("id"),
-                "name": agent.get("name", "N/A"),
-                "status": agent.get("status", "offline"),
-                "last_agent_response": self.__last_agent_response or "",
-            },
-            ensure_ascii=False,
-        )
-
-    def __get_active_agent_context(self) -> str:
-        if self.__active_agent_id is None or not self.__active_agent_open:
-            return "No agent currently has an open user-facing thread."
-        agent = self.__find_agent_by_id(self.__active_agent_id)
-        if agent is None:
-            return "No agent currently has an open user-facing thread."
-        return json.dumps(
-            {
-                "agent_id": agent.get("id"),
-                "name": agent.get("name", "N/A"),
-                "status": agent.get("status", "offline"),
-                "self_introduction": agent.get("self_introduction", "N/A"),
-                "last_agent_response": self.__last_agent_response or "",
-            },
-            ensure_ascii=False,
-        )
-
-    def __update_active_thread(self, agent_id: int, conversation_state: str | None):
-        if conversation_state == "open":
-            self.__active_agent_id = agent_id
-            self.__active_agent_open = True
-        elif conversation_state == "closed":
-            self.__clear_non_system_agent_memory()
-            if self.__active_agent_id == agent_id:
-                self.__active_agent_id = None
-                self.__active_agent_open = False
-
-    def __format_agent_status_for_help(self) -> str:
-        agents = []
-        for agent in sorted(self.__agents, key=lambda item: item.get("id", 0)):
-            agents.append(
-                {
-                    "name": agent.get("name", "N/A"),
-                    "status": agent.get("status", "offline"),
-                    "self_introduction": agent.get("self_introduction", "N/A"),
-                }
-            )
-        return json.dumps({"items": agents}, ensure_ascii=False, indent=2)
-
-    def __send_manager_message(self, user_message: str, message: str):
-        self.__append_recent_dialogue("user", "user", user_message)
+    def __speak_response(self, message: str, continue_conversation: bool = False):
         self.__append_recent_dialogue("assistant", "AgentManager", message)
-        self.__last_routed_agent_id = None
-        self.__last_agent_response = message
-        self.__active_agent_id = None
-        self.__active_agent_open = False
-        self.__is_last_session_end = True
-        self.__text2speach_queue.put(utils.prepare_text_for_tts(message))
+        self.__is_last_session_end = not continue_conversation
         if self.state != 'Speaking':
             self.start_speaking()
-
-    def __send_help_description(self, user_message: str, unclear: bool = False, help_message: str | None = None):
-        if help_message:
-            self.__send_manager_message(user_message, help_message)
-            return
-
-        HELP_DESCRIPTION_TEMPLATE = """
-        The user said:
-        "{message}"
-
-        The user's request was unclear: {unclear}
-
-        Available specialist agents:
-        {agent_registry}
-
-        Write the help response using the help rules in your system instructions.
-        ```json
-        {{"response_to_user": "<help description>"}}
-        ```
-        """
-        fallback = (
-            "I can help with reminders, saved memories, and general chat. "
-            "ReminderAgent handles time-based reminders. MemoryAgent handles local saved personal memories. "
-            "TalkAgent handles public knowledge, writing, weather, news, and internet information. "
-            "You can also say reset, close the machine, or shut up to return the system to idle."
-        )
-        try:
-            response = self.__chat_agent.step(
-                HELP_DESCRIPTION_TEMPLATE.format(
-                    message=user_message,
-                    unclear=str(unclear).lower(),
-                    agent_registry=self.__format_agent_status_for_help(),
-                )
-            )
-            json_content = utils.extract_json_from_response(response.msg.content)
-            AgentLogger.debug(f"Extracted help description JSON: {json_content}")
-            result_obj = json.loads(json_content)
-            help_message = str(result_obj.get("response_to_user", "")).strip() or fallback
-        except Exception as e:
-            AgentLogger.error(f"Failed to generate help description: {e}")
-            help_message = fallback
-
-        self.__send_manager_message(user_message, help_message)
-
-    def __broadcast_control_command(self, command: str):
-        for agent in self.__agents:
-            websocket = agent.get("websocket")
-            if agent.get("status") != "online" or websocket is None:
-                continue
-            try:
-                websocket.send(json.dumps({"control_command": command}, ensure_ascii=False))
-            except Exception as e:
-                AgentLogger.error(f"Failed to send control command to {agent.get('name', 'N/A')}: {e}")
+        self.__text2speach_queue.put(self.__utils.prepare_text_for_tts(message))
 
     def __clear_text_to_speech_queue(self):
         while not self.__text2speach_queue.empty():
             try:
                 self.__text2speach_queue.get_nowait()
-            except Exception:
+            except queue.Empty:
                 break
 
     def __handle_global_reset_command(self, message: str):
         AgentLogger.debug(f"Received global reset command: {message}")
-        self.__broadcast_control_command(ControlMsgConst.RESET_AGENTS)
-        self.__active_agent_id = None
-        self.__active_agent_open = False
-        self.__last_routed_agent_id = None
-        self.__last_agent_response = ""
         self.__recent_dialogue = []
         self.__is_last_session_end = True
-        # self.__text2speak.interrupt()
+        self.__text2speak.interrupt()
         self.__clear_text_to_speech_queue()
+        with self.__notification_lock:
+            self.__notification_ids_queued.clear()
         self.__chat_agent.clear_memory()
-        self.__refresh_agent_registry()
         system_reset_path = os.path.join(CM.get("raw_voice.file_path"), 'system_reset.wav')
-        utils.play_wav(system_reset_path)
+        self.__utils.play_wav(system_reset_path)
 
         if self.state != "Idle":
             try:
@@ -413,233 +304,131 @@ class AgentManager:
             except Exception as e:
                 AgentLogger.error(f"Failed to reset AgentManager state: {e}")
 
-    def __msg_handler(self, websocket):
-        agent = self.__find_agent_by_websocket(websocket)
-        if agent is not None:
-            agent['status'] = 'online'
-            AgentLogger.debug(f"Agent {agent['id']} reconnected on existing websocket.")
-            self.__refresh_agent_registry()
-        else:
-            AgentLogger.debug("New websocket connected, waiting for agent registration.")
-        try:
-            for message in websocket:
-                AgentLogger.debug(f"Received agent message: {message}")
-                json_content = json.loads(message)
-                if 'self_introduction' in json_content:
-                    agent_name = json_content.get('name')
-                    agent_intro = json_content.get('self_introduction')
-                    existing_agent = self.__find_agent_by_name(agent_name)
-                    if existing_agent is not None:
-                        existing_agent['websocket'] = websocket
-                        existing_agent['self_introduction'] = agent_intro
-                        existing_agent['name'] = agent_name
-                        existing_agent['status'] = 'online'
-                        agent = existing_agent
-                        AgentLogger.debug(f"Agent {agent['id']} ({agent_name}) is back online.")
-                    else:
-                        self.__agent_count += 1
-                        agent = {
-                            'id': self.__agent_count,
-                            'websocket': websocket,
-                            'self_introduction': agent_intro,
-                            'name': agent_name,
-                            'status': 'online',
-                        }
-                        self.__agents.append(agent)
-                        AgentLogger.debug(f"Registered new agent {agent['id']} ({agent_name}).")
-                    self.__refresh_agent_registry()
-                else:
-                    if agent is None:
-                        AgentLogger.error("Received non-registration message from unknown agent websocket.")
+    def __poll_reminders(self):
+        interval = max(1.0, float(CM.get("mcp.reminder_poll_interval_seconds", 2)))
+        while not self.__notification_stop.wait(interval):
+            try:
+                response = self.__mcp_client.call_tool("reminders", "get_pending_reminders", {})
+                if not response["ok"]:
+                    AgentLogger.error(f"Reminder polling failed: {response['result']}")
+                    continue
+                pending = response["result"].get("items", [])
+                for notification in pending:
+                    notification_id = notification.get("notification_id")
+                    text = str(notification.get("reminder_content", "")).strip()
+                    if not notification_id or not text:
                         continue
-                    # agent_desc = f"{{\"agent_id\": {agent['id']}, \"response\": {json_content['message']}}}"
-                    # self.__update_sys_desc(agent_desc)
-                    play_attention_chime = json_content.get('play_attention_chime', False)
-                    if play_attention_chime:
-                        chime_path = os.path.join(
-                            CM.get("raw_voice.file_path"),
-                            CM.get("reminder_audio.attention_chime", "voice_prompt.wav"),
+                    with self.__notification_lock:
+                        if notification_id in self.__notification_ids_queued:
+                            continue
+                        self.__notification_ids_queued.add(notification_id)
+                    chime_path = os.path.join(
+                        CM.get("raw_voice.file_path"),
+                        CM.get("reminder_audio.attention_chime", "station_chime.wav"),
+                    )
+                    try:
+                        self.__audio_play.play_wav_with_priority(
+                            chime_path, wait=True, notify_empty=False,
                         )
-                        utils.play_wav(chime_path, 1)
-                    conversation_state = json_content.get('conversation_state')
-                    if 'message_list' not in json_content:
-                        self.__update_agent_memory(agent['name'], json_content['message'])
-                        self.__append_recent_dialogue("assistant", agent['name'], json_content['message'])
-                        self.__last_routed_agent_id = agent['id']
-                        self.__last_agent_response = json_content['message']
-                        self.__update_active_thread(agent['id'], conversation_state)
-                        text = utils.prepare_text_for_tts(json_content['message'])
-                        print(f"Prepared text for TTS: {text}")
-                        self.__text2speach_queue.put(text)
-                    elif 'message_list' in json_content:
-                        combined_messages = []
-                        for item in json_content['message_list']:
-                            self.__update_agent_memory(agent['name'], item['message'])
-                            self.__append_recent_dialogue("assistant", agent['name'], item['message'])
-                            combined_messages.append(item['message'])
-                            text = utils.prepare_text_for_tts(item['message'])
-                            print(f"Prepared text for TTS: {text}")
-                            self.__text2speach_queue.put(text)
-                        self.__last_routed_agent_id = agent['id']
-                        self.__last_agent_response = "\n".join(combined_messages)
-                        self.__update_active_thread(agent['id'], conversation_state)
-                    if json_content['is_reminder_completed'] == True or conversation_state == 'closed':
+                    except Exception as error:
+                        self.__release_notification(notification_id)
+                        AgentLogger.error(f"Reminder chime playback failed: {error}")
+                        continue
+                    request = self.__SpeechRequest(
+                        text,
+                        on_played=lambda item_id=notification_id: self.__notification_ack_queue.put(item_id),
+                        on_cancel=lambda item_id=notification_id: self.__release_notification(item_id),
+                    )
+                    self.__text2speach_queue.put(request)
+                    if self.state not in {"Speaking", "Processing"}:
                         self.__is_last_session_end = True
-                    elif json_content['is_reminder_completed'] == False:
-                        self.__is_last_session_end = False
-                    if self.state != 'Speaking':
                         self.start_speaking()
+            except Exception as error:
+                AgentLogger.error(f"Reminder polling error: {error}")
 
-        except ConnectionClosedError as e:
-            AgentLogger.debug(f"连接异常关闭 (状态码: {e.code}): {e.reason}")
-            agent = self.__find_agent_by_websocket(websocket)
-            if agent is not None:
-                agent['websocket'] = None
-                agent['status'] = 'offline'
-                AgentLogger.debug(f"Agent {agent['id']} ({agent.get('name', 'N/A')}) went offline.")
-                self.__refresh_agent_registry()
+    def __release_notification(self, notification_id: str):
+        with self.__notification_lock:
+            self.__notification_ids_queued.discard(notification_id)
 
-        # 1006 通常表示客户端异常断开
-        except Exception as e:
-            AgentLogger.debug(f"Exception on {e}")
-            agent = self.__find_agent_by_websocket(websocket)
-            if agent is not None:
-                agent['websocket'] = None
-                agent['status'] = 'offline'
-                AgentLogger.debug(f"Agent {agent['id']} ({agent.get('name', 'N/A')}) went offline because of exception.")
-                self.__refresh_agent_registry()
-        AgentLogger.debug(f"Exit __msg_handler")
+    def __acknowledge_notifications(self):
+        while not self.__notification_stop.is_set():
+            notification_id = self.__notification_ack_queue.get()
+            if notification_id is None:
+                break
+            try:
+                result = self.__mcp_client.call_tool(
+                    "reminders", "acknowledge_reminder", {"notification_id": notification_id},
+                )
+                if not result["ok"]:
+                    AgentLogger.error(f"Reminder acknowledgement failed: {result['result']}")
+            except Exception as error:
+                AgentLogger.error(f"Reminder acknowledgement error: {error}")
+            finally:
+                self.__release_notification(notification_id)
 
-    def __process_msg_from_user(self):
-        USER_MSG_TEMPLATE:str = """
-        You are the router for a multi-agent assistant system.
-        A new user message arrived:
-        "{message}"
-
-        Task:
-        Decide one action using your system instructions:
-        - `reset` for global reset/idle/silence commands.
-        - `help` for ability/responsibility/usage questions; include concise help in `response_to_user`.
-        - `unclear` if it cannot be routed; include concise help in `response_to_user`.
-        - `route` for normal tasks; choose one online `agent_id`.
-        Use recent dialogue and the open-thread hint as context, but let clear new intent switch agents.
-
-        Always respond in the following format:
-        ```json
-        {{
-            "action": "<route|reset|help|unclear>",
-            "agent_id": <agent_id if action is route, otherwise null>,
-            "response_to_user": "<help text if action is help or unclear, otherwise empty>"
-        }}
-        ```
-        """
-        while True:
-            msg = self.__speach2text_queue.get()
-            if msg is not None and msg != "":
-                AgentLogger.debug(f"Received user message: {msg}")
-                try:
-                    response = self.__chat_agent.step(
-                        USER_MSG_TEMPLATE.format(
-                            message=msg,
-                            recent_dialogue=self.__format_recent_dialogue(),
-                            open_thread_hint=self.__get_active_agent_context(),
-                        )
-                    )
-                except Exception as e:
-                    AgentLogger.error(f"Error processing user message: {e}")
-                    self.__clear_latest_agent_memory()
-                    self.__send_help_description(msg, unclear=True)
+    def __process_mcp_messages(self):
+        while not self.__stop_event.is_set():
+            try:
+                message = self.__speach2text_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if message is None:
+                break
+            if not isinstance(message, str) or not message.strip():
+                continue
+            message = message.strip()
+            AgentLogger.debug(f"Received transcribed user message: {message}")
+            try:
+                if self.state != "Processing":
+                    self.process()
+                result = self.__orchestrator.process_message(message, self.__recent_dialogue)
+                if result["action"] == "ignore":
+                    self.start_listening()
                     continue
-                # Extract JSON from response
-                json_content = utils.extract_json_from_response(response.msg.content)
-                # Here you would typically parse the JSON and route the message to the appropriate agent
-                AgentLogger.debug(f"Extracted JSON: {json_content}")
-                try:
-                    result_obj = json.loads(json_content)
-                except Exception as e:
-                    AgentLogger.error(f"Failed to parse routing result: {e}")
-                    self.__clear_latest_agent_memory()
-                    self.__send_help_description(msg, unclear=True)
+                if result["action"] == "reset":
+                    self.__handle_global_reset_command(message)
                     continue
-
-                action = str(result_obj.get("action", "route")).strip().lower()
-                if action == "reset":
-                    self.__handle_global_reset_command(msg)
-                    continue
-                if action in {"help", "unclear"}:
-                    self.__clear_latest_agent_memory()
-                    self.__send_help_description(
-                        msg,
-                        unclear=action == "unclear",
-                        help_message=str(result_obj.get("response_to_user", "")).strip(),
-                    )
-                    continue
-
-                agent_id = result_obj.get("agent_id")
-                if agent_id is None:
-                    AgentLogger.error("Router did not return an agent_id.")
-                    self.__send_help_description(msg, unclear=True)
-                    continue
-                try:
-                    for agent in self.__agents:
-                        if agent['id'] == agent_id and agent.get('status') == 'online' and agent.get('websocket') is not None:
-                            self.__append_recent_dialogue("user", "user", msg)
-                            agent['websocket'].send(json.dumps({'user_message': msg}, ensure_ascii=False))
-                            self.__last_routed_agent_id = agent_id
-                            if self.state != 'Processing':
-                                self.process()
-                            break
-                    else:
-                        AgentLogger.error(f"Selected agent {agent_id} is offline or unavailable.")
-                        offline_msg = """
-                        The user said: "{msg}"
-                        Explain briefly in the user's language that the right agent is currently offline and ask them to try again later.
-                        Output in JSON format:
-                        ```json
-                        {{
-                           "response_to_user": "<message in user's language>"
-                        }}
-                        ```
-                        """
-                        response = self.__chat_agent.step(offline_msg.format(msg=msg))
-                        json_content = utils.extract_json_from_response(response.msg.content)
-                        json_obj = json.loads(json_content)
-                        self.__text2speach_queue.put(utils.prepare_text_for_tts(json_obj.get("response_to_user", "")))
-                        self.start_speaking()
-                except Exception as e:
-                    AgentLogger.error(f"Error processing user message: {e}")
-
-    def register_agent(self, agent: BaseProxy):
-        """Register a new agent with a unique identifier."""
-        agent_id = self.__agent_count
-        self.__agent_count += 1
-        if agent_id in self.__agents:
-            raise ValueError(f"Agent with ID {agent_id} is already registered.")
-        self.__agents[agent_id] = agent
-
-    def list_agents(self):
-        """List all registered agents."""
-        return list(self.__agents.keys())
+                self.__append_recent_dialogue("user", "user", message)
+                self.__speak_response(
+                    result["response"],
+                    continue_conversation=result.get("continue_conversation", False),
+                )
+            except Exception as error:
+                AgentLogger.error(f"Error processing transcribed user message: {error}")
+                self.__append_recent_dialogue("user", "user", message)
+                self.__speak_response("Sorry, I couldn't complete that request. Please try again.")
 
     def __wakeup_check(self):
-        #play a wakeup sound
-        # self.__audio_play.deactivate()
-        self.__audio_record.deactivate()
-        self.__text2speak.deactivate()
-        # self.__audio_record.wait_record_completed()
-        # self.__audio_play.wait_play_completed()
-        prompt_voice_path = os.path.join(CM.get("raw_voice.file_path"), 'voice_prompt.wav')
-        self.__is_last_session_end = False
-        utils.play_wav(prompt_voice_path)
-        time.sleep(1.5)  # Wait for the prompt to finish playing
-        AgentLogger.debug("audio prompt playback completed")
-        # self.wake_up()
+        if not self.__wakeup_lock.acquire(blocking=False):
+            return
+        try:
+            if self.state != "Idle":
+                return
+            self.__audio_record.deactivate()
+            self.__text2speak.deactivate()
+            self.__stop_timer()
+            prompt_voice_path = os.path.join(CM.get("raw_voice.file_path"), 'voice_prompt.wav')
+            self.__is_last_session_end = False
+            self.__audio_play.play_wav_with_priority(
+                prompt_voice_path, wait=True, notify_empty=False,
+            )
+            if self.__stop_event.is_set():
+                return
+            AgentLogger.debug("audio prompt playback completed")
+            if self.state == "Idle":
+                self.wake_up()
+        except Exception as error:
+            AgentLogger.error(f"Wake-up prompt failed: {error}")
+            self.reset()
+        finally:
+            self.__wakeup_lock.release()
 
     def __reset_timer(self, timeout:int=60):
-        if self.__timer is not None:
-            self.__timer.cancel()
-            self.__timer = None
-        self.__timer = threading.Timer(timeout, self.__timeout_callback)
+        self.__stop_timer()
+        timer = threading.Timer(timeout, lambda: self.__timeout_callback(timer))
+        timer.daemon = True
+        self.__timer = timer
+        self.__timer_state = self.state
         self.__timer.start()
 
     def __stop_timer(self):
@@ -652,31 +441,47 @@ class AgentManager:
         # self.__reset_timer()
 
     def __speech_to_text_empty_callback(self):
-        AgentLogger.debug("Speech-to-text result is empty.")
-        voice_prompt_path = os.path.join(CM.get("raw_voice.file_path"), 'unclear_user_words.wav')
-        utils.play_wav(voice_prompt_path)
-        self.__is_last_session_end = True
-        self.reset()
+        AgentLogger.debug("Ignoring empty speech-to-text result.")
+        if not self.__stop_event.is_set() and self.state == "Listening":
+            self.start_listening()
 
     def __no_voice_detect_callback(self, count):
         AgentLogger.debug(f"No voice detected for {count} times.")
-        if count >= CM.get("audio_record.no_voice_reminder_times"):
-            self.reset()
+        # Listening expires by elapsed time, not the recorder's silence count.
 
     def __voice_detect_callback(self):
         AgentLogger.debug("Voice detected.")
         self.__stop_timer()
 
-    def __timeout_callback(self):
+    def __timeout_callback(self, timer=None):
+        if self.__stop_event.is_set() or (timer is not None and timer is not self.__timer):
+            return
         AgentLogger.debug("Timer timed out.")
-        self.timeout()
+        if self.state == "Listening":
+            self.__is_last_session_end = True
+            self.timeout()
+            reset_path = os.path.join(CM.get("raw_voice.file_path"), 'system_reset.wav')
+            try:
+                self.__audio_play.play_wav_with_priority(reset_path, notify_empty=False)
+            except Exception as error:
+                AgentLogger.error(f"Listening timeout reset sound failed: {error}")
+        elif self.state == "Processing":
+            self.timeout()
 
     def __play_empty_callback(self):
-        AgentLogger.debug("Audio play queue is empty, stopping speaking.")
-        if self.__is_last_session_end:
-            self.reset()
-        else:
-            self.start_listening()
+        # Never block the playback worker while wake-up waits for its prompt.
+        if not self.__wakeup_lock.acquire(blocking=False):
+            return
+        try:
+            AgentLogger.debug("Audio play queue is empty, stopping speaking.")
+            if self.state == "Processing":
+                return
+            if self.__is_last_session_end:
+                self.reset()
+            else:
+                self.start_listening()
+        finally:
+            self.__wakeup_lock.release()
 
     def on_enter_idle(self):
         AgentLogger.debug("Entering Idle state")
@@ -690,7 +495,10 @@ class AgentManager:
         # self.__audio_play.deactivate()
         self.__text2speak.deactivate()
         self.__audio_record.activate()
-        self.__stop_timer()
+        if self.__timer is not None and self.__timer_state != "Listening":
+            self.__stop_timer()
+        if self.__timer is None:
+            self.__reset_timer(30)
 
     def on_enter_speaking(self):
         AgentLogger.debug("Entering Speaking state")
@@ -705,10 +513,66 @@ class AgentManager:
         self.__audio_record.deactivate()
         self.__text2speak.deactivate()
         voice_path = os.path.join(CM.get("raw_voice.file_path"), 'under_handling.wav')
-        utils.play_wav(voice_path,1)
+        self.__utils.play_wav(voice_path, 1)
 
     def start(self):
-        self.__process_msg_from_user()
+        self.__process_mcp_messages()
 
-agentMgr = AgentManager()
-agentMgr.start()
+    def stop(self):
+        self.__stop_event.set()
+        self.__notification_stop.set()
+        self.__speach2text_queue.put(None)
+        self.__notification_ack_queue.put(None)
+
+    def close(self):
+        if self.__closed:
+            return
+        self.__closed = True
+        self.stop()
+        monitor = getattr(self, "_AgentManager__audio_device_monitor_thread", None)
+        if monitor is not None and monitor is not threading.current_thread():
+            monitor.join()
+        self.__stop_timer()
+        for name, component, method in (
+            ("wake-up", self.__wakeup_obj, "stop"),
+            ("audio recording", self.__audio_record, "stop"),
+            ("speech recognition", self.__speech_to_text, "stop"),
+            ("text-to-speech", self.__text2speak, "stop"),
+            ("audio playback", self.__audio_play, "close"),
+            ("MCP client", self.__mcp_client, "close"),
+        ):
+            try:
+                getattr(component, method)()
+            except Exception as error:
+                AgentLogger.error(f"Failed to stop {name}: {error}")
+        try:
+            self.__pa.terminate()
+        except Exception as error:
+            AgentLogger.error(f"Failed to terminate audio: {error}")
+
+
+def main():
+    manager = None
+
+    def stop_service(signum, frame):
+        AgentLogger.info("SIGTERM received; stopping AgentManager.")
+        if manager is None:
+            raise SystemExit(0)
+        manager.stop()
+
+    previous_sigterm = signal.signal(signal.SIGTERM, stop_service)
+    try:
+        manager = AgentManager()
+        manager.start()
+    except KeyboardInterrupt:
+        AgentLogger.info("Ctrl+C received; stopping AgentManager.")
+    finally:
+        try:
+            if manager is not None:
+                manager.close()
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+if __name__ == "__main__":
+    main()
