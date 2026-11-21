@@ -20,15 +20,16 @@ configured under `mcp.servers.nas_dlna`. The NAS server is named
 
 ```mermaid
 flowchart TD
-    User[User voice request] --> Manager[agent_manager.py<br/>voice interface and LLM]
-    Manager <-->|MCP over stdio| Reminder[reminder_mcp_server.py<br/>reminder_service.py]
-    Manager <-->|MCP over stdio| Memory[memory_mcp_server.py<br/>memory_service.py]
-    Manager <-->|MCP over stdio| Talk[talk_mcp_server.py<br/>talk_service.py]
-    Manager -. optional, configured in config.yaml .-> NAS[nas_dlna_mcp_server.py<br/>nas_media_service.py]
+    User[User voice request] --> Manager[agent_manager.py]
+    Manager <-->|MCP over stdio| Reminder[reminder_mcp_server.py]
+    Manager <-->|MCP over stdio| Memory[memory_mcp_server.py]
+    Manager <-->|MCP over stdio| Talk[talk_mcp_server.py]
+    Manager -.->|Optional, configured in config.yaml| NAS[nas_dlna_mcp_server.py]
     Reminder --> ReminderData[(Reminder state)]
     Memory --> MemoryData[(Memory state)]
     Talk --> Providers[External information providers]
-    NAS --> Index[(SQLite media index)]
+    NAS --> NASService[nas_media_service.py]
+    NASService --> Index[(SQLite media index)]
     NAS --> TV[DLNA TV and NAS media endpoint]
 ```
 
