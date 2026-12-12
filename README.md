@@ -1,5 +1,14 @@
 # Family Door Assistant
 
+https://github.com/user-attachments/assets/79d3eafe-6e8a-4785-9b45-61668c70f0a6
+
+https://github.com/user-attachments/assets/b549fa27-44e7-432e-b76a-b9ea5452cabf
+
+
+https://github.com/user-attachments/assets/e5efcdd3-5526-4501-9708-e9dc9b7f67cc
+
+
+
 ## Overview
 
 Run the application from `agent_manager.py`, the voice-facing assistant and
